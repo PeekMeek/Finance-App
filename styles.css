@@ -400,3 +400,6 @@ table.cmp td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var
 .hh-choice > div { background: var(--surface-2); border-radius: 12px; padding: 14px; }
 .hh-choice p { margin: 4px 0 10px; }
 @media (max-width: 560px) { .hh-choice { grid-template-columns: 1fr; } }
+
+.goal-pill { background: var(--accent-soft); color: var(--accent); }
+.goal-spent { cursor: pointer; font-size: 13px; background: var(--bad-soft); padding: 6px 10px; border-radius: 10px; }

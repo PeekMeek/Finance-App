@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.10.0';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -244,7 +244,7 @@ function widgetSettingsCard() {
       <p class="faint">Shows what’s left in your budget on your iPhone home screen, using the free <a href="https://apps.apple.com/app/scriptable/id1405459188" target="_blank" rel="noopener">Scriptable</a> app. Tally sends only your budget totals to your own Cloudflare Worker — no transactions or account details.</p>
       ${w.lastError ? `<div class="note warn">${esc(w.lastError)}</div>` : ''}
       <label class="check"><input type="checkbox" id="wg-enabled" ${w.enabled ? 'checked' : ''}> Send my budget to the widget</label>
-      <label class="field"><span>Worker URL</span><input class="input" id="wg-url" placeholder="https://tally-proxy.yourname.workers.dev" value="${esc(w.url || state.settings.proxy || '')}"></label>
+      <label class="field"><span>Worker URL</span><input class="input" id="wg-url" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://tally-proxy.yourname.workers.dev" value="${esc(w.url || state.settings.proxy || '')}"></label>
       <label class="field"><span>Widget key</span>
         <div class="row"><input class="input" id="wg-key" value="${esc(w.key)}" placeholder="Generate one →" style="font-family:ui-monospace,monospace;font-size:12px"><button class="btn small" style="flex:0 0 auto" data-act="wg-genkey">Generate</button><button class="btn small" style="flex:0 0 auto" data-act="wg-copykey">Copy</button></div>
       </label>
@@ -396,14 +396,15 @@ function monthTxns(month) {
 // byCat holds budgeted spending only; excluded categories (e.g. work expenses) are tallied separately.
 function monthSpending(month) {
   const byCat = {}, excluded = {};
-  let income = 0;
+  let income = 0, fromGoals = 0;
   for (const t of monthTxns(month)) {
     if (t.category === 'transfer') continue;
     if (t.category === 'income') { income += t.amount; continue; }
+    if (t.goalId && goalById(t.goalId)) { fromGoals -= t.amount; continue; } // paid out of a savings goal
     const bucket = isExcluded(t.category) ? excluded : byCat;
     bucket[t.category] = (bucket[t.category] || 0) - t.amount; // outflow is negative → positive spend
   }
-  return { byCat, excluded, income };
+  return { byCat, excluded, income, fromGoals };
 }
 
 /* =========================================================================
@@ -897,6 +898,17 @@ function safeRender() {
 }
 document.addEventListener('focusout', () => { if (ui.renderPending) { ui.renderPending = false; setTimeout(() => { if (!document.activeElement?.closest?.('#view input, #view textarea, #view select')) render(); else ui.renderPending = true; }, 50); } });
 
+// Accepts "Https://Financeapp.x.workers.dev/summary ", "financeapp.x.workers.dev", etc. → "https://financeapp.x.workers.dev"
+function normalizeWorkerUrl(raw) {
+  let u = String(raw || '').trim().replace(/\s+/g, '');
+  if (!u) return '';
+  if (!/^[a-z]+:\/\//i.test(u)) u = 'https://' + u;
+  try {
+    const p = new URL(u);
+    if (p.hostname === 'localhost') return p.origin;
+    return 'https://' + p.host.toLowerCase();
+  } catch { return ''; }
+}
 function householdCard() {
   const c = state.settings.cloud || {};
   const on = !!c.code;
@@ -914,7 +926,7 @@ function householdCard() {
       <p class="faint" style="margin-top:10px">Keep the code private — anyone with it and your worker address can see your Tally data. It’s encrypted with this code before it leaves your device, so the worker can’t read it.</p>`
     : `
       <p class="faint">Keep your phone, your desktop and your wife’s phone showing the same transactions, categories, budgets and goals. Uses the same Cloudflare Worker as the widget (with its <code>TALLY_KV</code> storage).</p>
-      <label class="field"><span>Worker URL</span><input class="input" id="hh-url" placeholder="https://financeapp.yourname.workers.dev" value="${esc(url)}"></label>
+      <label class="field"><span>Worker URL</span><input class="input" id="hh-url" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://financeapp.yourname.workers.dev" value="${esc(url)}"></label>
       <div class="hh-choice">
         <div><b>First device</b><p class="faint">Start a household from the data on this device.</p><button class="btn primary" data-act="hh-start">Start syncing</button></div>
         <div><b>Another device</b><p class="faint">Enter the code from your first device.</p>
@@ -926,8 +938,9 @@ function householdCard() {
 async function householdAction(act) {
   const c = (state.settings.cloud ||= { url: '', code: '', rev: 0, last: null, error: null });
   if (act === 'hh-start' || act === 'hh-join') {
-    const url = ($('#hh-url')?.value || '').trim();
-    if (!/^(https:\/\/|http:\/\/localhost)/.test(url)) return toast('Paste your worker URL first (starts with https://)');
+    const url = normalizeWorkerUrl($('#hh-url')?.value);
+    if (!url || !/\./.test(new URL(url).hostname) && !/localhost/.test(url)) return toast('Paste your worker URL first, e.g. https://financeapp.yourname.workers.dev');
+    if ($('#hh-url')) $('#hh-url').value = url;
     let code;
     if (act === 'hh-join') {
       const n = normCode($('#hh-join-code').value);
@@ -1128,7 +1141,7 @@ function showCopilotReport(res) {
   const tallyMonth = m => {
     const byCat = {};
     for (const t of state.transactions) {
-      if (!t.date.startsWith(m) || !res.accountIds.has(t.accountId) || !isSpend(t.accountId, t.category)) continue;
+      if (!t.date.startsWith(m) || !res.accountIds.has(t.accountId) || !isSpend(t.accountId, t.category) || t.goalId) continue;
       byCat[t.category] = (byCat[t.category] || 0) - t.amount;
     }
     return byCat;
@@ -1319,7 +1332,7 @@ function spendingByDay(month) {
   const days = daysInMonth(parseISO(month + '-01'));
   const daily = new Array(days + 1).fill(0);
   for (const t of monthTxns(month)) {
-    if (t.category === 'transfer' || t.category === 'income' || isExcluded(t.category)) continue;
+    if (t.category === 'transfer' || t.category === 'income' || isExcluded(t.category) || (t.goalId && goalById(t.goalId))) continue;
     daily[+t.date.slice(8, 10)] -= t.amount;
   }
   const cum = [0]; for (let d = 1; d <= days; d++) cum[d] = cum[d - 1] + daily[d];
@@ -1649,7 +1662,7 @@ function txnRow(t) {
     <div class="txn-ico">${c.emoji}</div>
     <div style="min-width:0">
       <div class="txn-desc">${esc(prettyDesc(t.desc))}</div>
-      <div class="txn-meta">${t.pending ? '<span class="pill pending">Pending</span>' : ''}<span>${esc(c.name)}</span><span>·</span><span>${esc(acctName(a))}</span>${t.note ? `<span>· ${esc(t.note)}</span>` : ''}</div>
+      <div class="txn-meta">${t.pending ? '<span class="pill pending">Pending</span>' : ''}<span>${esc(c.name)}</span><span>·</span><span>${esc(acctName(a))}</span>${t.goalId && goalById(t.goalId) ? `<span class="pill goal-pill">🎯 ${esc(goalById(t.goalId).name)}</span>` : ''}${t.note ? `<span>· ${esc(t.note)}</span>` : ''}</div>
     </div>
     <div class="txn-amt num ${t.amount > 0 ? 'pos' : ''}">${money(t.amount, { sign: true })}${t.reviewed ? '' : ' <span class="new-dot"></span>'}</div>
   </div>`;
@@ -1658,7 +1671,7 @@ function txnRow(t) {
 /* ---------- Budget ---------- */
 function renderBudget() {
   const m = ui.budgetMonth;
-  const { byCat, income } = monthSpending(m);
+  const { byCat, income, fromGoals } = monthSpending(m);
   const isCurrent = m === monthKey(new Date());
   const monthPct = isCurrent ? new Date().getDate() / new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).getDate() : (m < monthKey(new Date()) ? 1 : 0);
   const budgeted = state.categories.reduce((s, c) => s + budgetFor(c.id, m), 0);
@@ -1681,6 +1694,7 @@ function renderBudget() {
         <div><div class="k">${left >= 0 ? 'Left' : 'Over'}</div><div class="v num ${left < 0 ? 'neg' : 'pos'}">${money(Math.abs(left), { cents: false })}</div></div>
       </div>
       <div class="bar ${spent > budgeted ? 'over' : ''}" style="margin:14px 0 8px"><i style="width:${Math.min(100, budgeted ? spent / budgeted * 100 : 0)}%"></i>${isCurrent ? `<span class="tick" style="left:${monthPct * 100}%"></span>` : ''}</div>
+      ${fromGoals > 0 ? `<div class="faint" style="margin-bottom:4px">🎯 Paid from savings goals this month: <b class="num">${money(fromGoals, { cents: false })}</b> (not counted above)</div>` : ''}
       <div class="faint">Income this month: <b class="num pos">${money(income, { cents: false })}</b>${income ? ` · ${income - spent >= 0 ? 'kept' : 'short'} <b class="num">${money(Math.abs(income - spent), { cents: false })}</b>` : ''}</div>
     </section>
     ${renderPayCard(budgeted)}
@@ -1846,7 +1860,10 @@ function categoryTreeCard(m, byCat, pace) {
 }
 
 /* ---------- Goals ---------- */
-function goalSaved(g) { return (g.start || 0) + g.contributions.reduce((s, c) => s + c.amount, 0); }
+function goalById(id) { return state.goals.find(g => g.id === id); }
+function goalExpenses(g) { return state.transactions.filter(t => t.goalId === g.id); }
+function goalSpent(g) { return goalExpenses(g).reduce((s, t) => s - t.amount, 0); } // expenses are negative amounts
+function goalSaved(g) { return (g.start || 0) + g.contributions.reduce((s, c) => s + c.amount, 0) - goalSpent(g); }
 function renderGoals() {
   const total = state.goals.reduce((s, g) => s + goalSaved(g), 0);
   const target = state.goals.reduce((s, g) => s + g.target, 0);
@@ -1884,7 +1901,8 @@ function goalCard(g) {
       <div class="ring"><svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="${r}" fill="none" stroke="var(--surface-2)" stroke-width="7"/><circle cx="32" cy="32" r="${r}" fill="none" stroke="var(--accent)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${pct * C} ${C}"/></svg><span>${Math.round(pct * 100)}%</span></div>
       <div style="min-width:0"><div class="goal-emoji">${esc(g.emoji || '🎯')}</div><h3>${esc(g.name)}</h3></div>
     </div>
-    <div class="goal-stats"><span class="num"><b style="color:var(--ink)">${money(saved, { cents: false })}</b> saved</span><span class="num">of ${money(g.target, { cents: false })}</span></div>
+    <div class="goal-stats"><span class="num"><b style="color:${saved < 0 ? 'var(--bad)' : 'var(--ink)'}">${money(saved, { cents: false })}</b> ${goalSpent(g) ? 'available' : 'saved'}</span><span class="num">of ${money(g.target, { cents: false })}</span></div>
+    ${goalSpent(g) ? `<div class="goal-stats goal-spent" data-act="edit-goal" data-id="${g.id}"><span>🧾 Spent from goal · ${goalExpenses(g).length}</span><span class="num neg">−${money(goalSpent(g), { cents: false })}</span></div>` : ''}
     ${g.yearly > 0 ? (() => {
       const yr = String(new Date().getFullYear());
       const ytd = g.contributions.filter(c => c.date.startsWith(yr)).reduce((x, c) => x + c.amount, 0);
@@ -1928,7 +1946,7 @@ function renderSettings() {
       <details>
         <summary class="faint" style="cursor:pointer">Sync proxy & schedule</summary>
         <div style="margin-top:10px">
-          <label class="field"><span>Proxy URL (only if syncing is blocked by your browser)</span><input class="input" id="sf-proxy" placeholder="https://tally-proxy.yourname.workers.dev" value="${esc(s.proxy)}"></label>
+          <label class="field"><span>Proxy URL (only if syncing is blocked by your browser)</span><input class="input" id="sf-proxy" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://tally-proxy.yourname.workers.dev" value="${esc(s.proxy)}"></label>
           <label class="field"><span>Check for new transactions every</span>
             <select class="input" id="sf-interval">${[1, 2, 4, 6, 12, 24].map(h => `<option value="${h}" ${s.autoSyncHours === h ? 'selected' : ''}>${h} hour${h > 1 ? 's' : ''}</option>`).join('')}<option value="0" ${!s.autoSyncHours ? 'selected' : ''}>Only when I tap sync</option></select>
           </label>
@@ -2095,6 +2113,9 @@ function editTxn(id) {
     <label class="field"><span>Date</span><input class="input" name="date" type="date" value="${t.date}" required></label>` : ''}
     <div class="field"><span>Category</span>${catPicker(t.category)}</div>
     <label class="check"><input type="checkbox" name="remember" checked> Always use this category for “${esc(merchantKey(t.desc) || t.desc)}”</label>
+    ${state.goals.length && t.amount < 0 ? `<label class="field"><span>🎯 Pay from a savings goal</span>
+      <select class="input" name="goalId"><option value="">No — count it in my budget</option>${state.goals.map(g => `<option value="${g.id}" ${t.goalId === g.id ? 'selected' : ''}>${esc(g.emoji)} ${esc(g.name)} · ${money(goalSaved(g) + (t.goalId === g.id ? -t.amount : 0), { cents: false })} available</option>`).join('')}</select>
+      <span class="faint" style="font-weight:400">Takes the cost out of the goal’s savings instead of this month’s budget.</span></label>` : ''}
     <label class="field"><span>Note</span><input class="input" name="note" value="${esc(t.note || '')}" placeholder="Optional"></label>
     <div class="modal-actions">
       ${editable ? '<button class="btn danger" value="delete" formnovalidate>Delete</button><span class="spacer"></span>' : ''}
@@ -2105,6 +2126,11 @@ function editTxn(id) {
       const f = Object.fromEntries(new FormData(form));
       const changed = f.category !== t.category;
       t.category = f.category; t.note = f.note.trim(); t.reviewed = true;
+      if ('goalId' in f) {
+        const before = t.goalId || '';
+        if (f.goalId) t.goalId = f.goalId; else delete t.goalId;
+        if (f.goalId && f.goalId !== before) { const g = goalById(f.goalId); setTimeout(() => toast(`${money(-t.amount)} taken from ${g.name} · ${money(goalSaved(g), { cents: false })} left in it`), 50); }
+      }
       if (editable) { t.desc = f.desc.trim(); t.amount = round2(+f.amount); t.date = f.date; }
       if (f.remember && changed) {
         const key = merchantKey(t.desc);
@@ -2295,6 +2321,7 @@ function editGoal(id) {
       <label class="field"><span>Target yearly amount</span><input class="input" name="yearly" type="number" step="1" min="0" value="${g?.yearly ?? ''}" placeholder="e.g. 3000"></label>
     </div>
     <p class="faint" id="goal-monthly-hint" style="margin-top:-4px">Fill in either one and Tally works out the other. At the end of each month it asks whether to add your monthly contribution.</p>
+    ${g && goalExpenses(g).length ? `<div class="field"><span>Paid from this goal (${money(goalSpent(g))})</span><div class="txn-list">${goalExpenses(g).map(txnRow).join('')}</div></div>` : ''}
     ${g && g.contributions.length ? `<div class="field"><span>Contributions</span><div class="txn-list">${[...g.contributions].reverse().map(c => `<div class="txn" style="cursor:default"><div class="txn-ico">${c.amount >= 0 ? '➕' : '➖'}</div><div><div class="txn-desc">${dayLabel(c.date)}</div>${c.note ? `<div class="txn-meta">${esc(c.note)}</div>` : ''}</div><div class="txn-amt num ${c.amount >= 0 ? 'pos' : 'neg'}">${money(c.amount, { sign: true })} <button class="link-btn" value="rm:${c.id}" formnovalidate title="Remove">✕</button></div></div>`).join('')}</div></div>` : ''}
     <div class="modal-actions">
       ${g ? '<button class="btn danger" value="delete" formnovalidate>Delete goal</button><span class="spacer"></span>' : ''}
@@ -2312,10 +2339,13 @@ function editGoal(id) {
       let mAuto = !g?.monthly, yAuto = !g?.yearly;
       form.monthly.addEventListener('input', () => { mAuto = false; if (yAuto) form.yearly.value = form.monthly.value ? Math.round(+form.monthly.value * 12) : ''; });
       form.yearly.addEventListener('input', () => { yAuto = false; if (mAuto) form.monthly.value = form.yearly.value ? Math.round(+form.yearly.value / 12) : ''; });
+      form.addEventListener('click', e => { const r = e.target.closest('.txn[data-id]'); if (r && !e.target.closest('button')) { e.preventDefault(); $('#modal').close(); editTxn(r.dataset.id); } });
     },
     v => {
       if (v === 'delete') {
-        if (!confirmInline(`Delete “${g.name}”?`)) return false;
+        const linked = goalExpenses(g).length;
+        if (!confirmInline(`Delete “${g.name}”?${linked ? ` Its ${linked} expense${linked === 1 ? '' : 's'} will count toward your budget again.` : ''}`)) return false;
+        for (const t of goalExpenses(g)) delete t.goalId;
         state.goals = state.goals.filter(x => x.id !== id); save(); render();
       } else if (v.startsWith('rm:')) {
         g.contributions = g.contributions.filter(c => c.id !== v.slice(3)); save(); render();
@@ -2547,7 +2577,7 @@ function readWidgetForm() {
   const w = state.settings.widget;
   if (!$('#wg-url')) return;
   w.enabled = $('#wg-enabled').checked;
-  w.url = $('#wg-url').value.trim();
+  w.url = normalizeWorkerUrl($('#wg-url').value);
   w.key = $('#wg-key').value.trim();
   w.showSynced = $('#wg-synced').checked;
 }
