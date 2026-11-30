@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.9.0';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -122,6 +122,7 @@ function freshState() {
       includeRetirement: false, // retirement stays out of net worth unless switched on
       pay: null,                 // { amount, freq } — take-home pay per paycheck
       widget: { enabled: false, url: '', key: '', selected: [], showSynced: true, lastPush: null, lastError: null },
+      cloud: { url: '', code: '', rev: 0, last: null, error: null }, // household sync — stays on this device
     },
   };
 }
@@ -133,6 +134,7 @@ function loadState() {
     const base = freshState();
     const st = { ...base, ...s, settings: { ...base.settings, ...(s.settings || {}) } };
     st.settings.widget = { ...base.settings.widget, ...(st.settings.widget || {}) };
+    st.settings.cloud = { ...base.settings.cloud, ...(st.settings.cloud || {}) };
     if (!st.reviewMigrated) {
       // Everything older than a week counts as already looked at.
       const cutoff = isoDate(new Date(Date.now() - 7 * 86400000));
@@ -169,6 +171,7 @@ function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
   catch (e) { toast('Could not save — device storage is full'); console.error(e); }
   queueWidgetPush();
+  if (typeof queueCloudSync === 'function') queueCloudSync();
 }
 
 /* ---------- Home-screen widget (Scriptable) ---------- */
@@ -689,6 +692,268 @@ function openCSVImport(file) {
 }
 
 /* =========================================================================
+   Household sync — every device keeps a full copy; changes merge through your worker.
+   Data is encrypted here with the household code before it leaves the device.
+   ========================================================================= */
+const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'categoriesV2', 'reviewMigrated'];
+const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'pay', 'widget'];
+const DEVICE_ONLY_WIDGET = ['lastPush', 'lastError'];
+const B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+// Tiny IndexedDB key/value store — keeps the last-synced copy without using up localStorage.
+const idb = (() => {
+  let dbp;
+  const open = () => dbp ||= new Promise((res, rej) => {
+    const r = indexedDB.open('tally', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  const run = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => { const t = db.transaction('kv', mode); const q = fn(t.objectStore('kv')); t.oncomplete = () => res(q.result); t.onerror = () => rej(t.error); });
+  };
+  return { get: k => run('readonly', s => s.get(k)), set: (k, v) => run('readwrite', s => s.put(v, k)), del: k => run('readwrite', s => s.delete(k)) };
+})();
+
+/* ---------- code & crypto ---------- */
+function newHouseholdCode() {
+  const b = crypto.getRandomValues(new Uint8Array(25));
+  const s = Array.from(b, x => B32[x & 31]).join('');
+  return s.match(/.{5}/g).join('-');
+}
+function normCode(c) { return String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').split('').filter(ch => B32.includes(ch)).join(''); }
+const enc = new TextEncoder(), dec = new TextDecoder();
+function toB64(bytes) { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); }
+function fromB64(b64) { const s = atob(b64); const out = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i); return out; }
+let keyCache = {};
+async function cloudKeys(code) {
+  const n = normCode(code);
+  if (keyCache[n]) return keyCache[n];
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode('tally-space|' + n)));
+  const space = Array.from(digest, x => x.toString(16).padStart(2, '0')).join('').slice(0, 40);
+  const material = await crypto.subtle.importKey('raw', enc.encode(n), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: enc.encode('tally-sync-v1'), iterations: 60000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  return (keyCache[n] = { space, key });
+}
+async function gzip(bytes) {
+  if (typeof CompressionStream === 'undefined') return null;
+  return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+}
+async function gunzip(bytes) {
+  return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+}
+async function encryptDoc(doc, key) {
+  let bytes = enc.encode(JSON.stringify(doc)), gz = false;
+  const z = await gzip(bytes); if (z) { bytes = z; gz = true; }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes));
+  return { v: 1, gz, iv: toB64(iv), ct: toB64(ct) };
+}
+async function decryptEnv(env, key) {
+  let bytes;
+  try { bytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(env.iv) }, key, fromB64(env.ct))); }
+  catch { throw new Error('Couldn’t unlock the household data — check the code'); }
+  if (env.gz) bytes = await gunzip(bytes);
+  return JSON.parse(dec.decode(bytes));
+}
+
+/* ---------- three-way merge ---------- */
+function stable(v) {
+  if (v === undefined) return '~';
+  return JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x)) ? Object.keys(x).sort().reduce((o, kk) => (o[kk] = x[kk], o), {}) : x);
+}
+const same = (a, b) => a === b || stable(a) === stable(b);
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+function arrayKey(...arrs) {
+  for (const a of arrs) if (Array.isArray(a)) { const s = a.find(x => isObj(x)); if (s) return 'id' in s ? 'id' : 'd' in s ? 'd' : null; }
+  return null;
+}
+// base = what both sides last agreed on; local = this device; remote = the cloud copy.
+// Whatever changed on only one side wins; if both changed the same field, `pref` decides.
+function merge3(b, l, r, pref = 'local', field = '') {
+  if (same(l, r)) return l;
+  if (same(b, l)) return r;
+  if (same(b, r)) return l;
+  if (l === undefined || r === undefined) return l === undefined ? r : l; // deleted on one side, edited on the other → keep the edit
+  if (isObj(l) && isObj(r)) {
+    const out = {}, bb = isObj(b) ? b : {};
+    for (const k of new Set([...Object.keys(l), ...Object.keys(r)])) {
+      const v = merge3(bb[k], l[k], r[k], pref, k);
+      if (v !== undefined) out[k] = v;
+    }
+    return out;
+  }
+  if (Array.isArray(l) && Array.isArray(r)) {
+    const k = arrayKey(l, r, b);
+    if (k) {
+      const toMap = a => new Map((Array.isArray(a) ? a : []).filter(x => isObj(x) && x[k] != null).map(x => [x[k], x]));
+      const B = toMap(b), L = toMap(l), R = toMap(r);
+      const ids = [...L.keys(), ...[...R.keys()].filter(x => !L.has(x))];
+      const out = [];
+      for (const id of ids) { const v = merge3(B.get(id), L.get(id), R.get(id), pref, field); if (v !== undefined) out.push(v); }
+      return out;
+    }
+  }
+  if (typeof l === 'number' && typeof r === 'number' && /^(lastSync|balanceDate|promptedThrough)$/.test(field)) return Math.max(l, r);
+  return pref === 'remote' ? r : l;
+}
+function dedupeAccounts(doc) {
+  const seen = {}, remap = {};
+  doc.accounts = (doc.accounts || []).filter(a => {
+    if (a.source !== 'simplefin' || !a.extId) return true;
+    if (seen[a.extId]) { remap[a.id] = seen[a.extId]; return false; }
+    seen[a.extId] = a.id; return true;
+  });
+  if (Object.keys(remap).length) for (const t of doc.transactions || []) if (remap[t.accountId]) t.accountId = remap[t.accountId];
+}
+
+/* ---------- shared document ---------- */
+function sharedDoc() {
+  const doc = {};
+  for (const k of SHARED_KEYS) doc[k] = state[k];
+  doc.settings = {};
+  for (const k of SHARED_SETTINGS) doc.settings[k] = state.settings[k];
+  if (doc.settings.widget) { doc.settings.widget = { ...doc.settings.widget }; for (const k of DEVICE_ONLY_WIDGET) delete doc.settings.widget[k]; }
+  return JSON.parse(JSON.stringify(doc));
+}
+function applySharedDoc(doc) {
+  const base = freshState();
+  for (const k of SHARED_KEYS) state[k] = doc[k] ?? base[k];
+  for (const k of SHARED_SETTINGS) {
+    if (k === 'widget') state.settings.widget = { ...base.settings.widget, ...(doc.settings?.widget || {}), lastPush: state.settings.widget?.lastPush ?? null, lastError: state.settings.widget?.lastError ?? null };
+    else if (doc.settings && k in doc.settings) state.settings[k] = doc.settings[k];
+  }
+  sortTxns();
+  persist();
+}
+function persist() { try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { toast('Could not save — device storage is full'); } }
+
+/* ---------- syncing ---------- */
+let cloudBusy = false, cloudTimer = null;
+function cloudReady() { const c = state?.settings?.cloud; return !!(c && c.url && c.code && !state.demo); }
+function queueCloudSync(delay = 4000) {
+  if (!cloudReady() || ui.applyingRemote) return;
+  clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(() => cloudSync(), delay);
+}
+async function cloudSync({ join = false, manual = false } = {}) {
+  if (!cloudReady()) return false;
+  if (cloudBusy) { queueCloudSync(); return false; }
+  if ($('#modal').open && !join) { queueCloudSync(5000); return false; } // don't swap data under an open editor
+  cloudBusy = true; ui.cloudSyncing = true; renderSyncStatus();
+  const c = state.settings.cloud;
+  let changed = false;
+  try {
+    const { space, key } = await cloudKeys(c.code);
+    const endpoint = c.url.replace(/\/$/, '') + '/sync/' + space;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let res;
+      try { res = await fetch(endpoint, { cache: 'no-store' }); }
+      catch { throw new Error('Couldn’t reach your worker — check the URL and your connection'); }
+      let remote = null, rrev = 0;
+      if (res.status === 200) { const env = await res.json(); rrev = env.rev || 0; remote = await decryptEnv(env, key); }
+      else if (res.status === 404) { if (join) throw new Error('No household found for that code — check it and try again'); }
+      else throw new Error((await res.json().catch(() => ({}))).error || `Worker returned ${res.status}`);
+
+      const baseStr = join ? null : await idb.get('cloud-base:' + space);
+      const base = baseStr ? JSON.parse(baseStr) : undefined;
+      const local = sharedDoc();
+      const merged = remote ? merge3(base, local, remote, join ? 'remote' : 'local') : local;
+      dedupeAccounts(merged);
+      if (!same(merged, local)) { ui.applyingRemote = true; applySharedDoc(merged); ui.applyingRemote = false; changed = true; }
+
+      let rev = rrev;
+      if (!remote || !same(merged, remote)) {
+        const env = await encryptDoc(merged, key);
+        const put = await fetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Base-Rev': String(rrev) }, body: JSON.stringify(env) });
+        if (put.status === 409) continue; // another device saved first — merge again on top of theirs
+        if (!put.ok) throw new Error((await put.json().catch(() => ({}))).error || `Worker returned ${put.status}`);
+        rev = (await put.json()).rev;
+      }
+      await idb.set('cloud-base:' + space, JSON.stringify(merged));
+      c.rev = rev; c.last = Date.now(); c.error = null;
+      persist();
+      if (manual) toast(changed ? 'Synced — changes from your other devices are in' : 'Everything’s in sync');
+      if (changed) queueWidgetPush();
+      return true;
+    }
+    throw new Error('Another device kept saving at the same time — try again in a moment');
+  } catch (e) {
+    ui.applyingRemote = false;
+    c.error = e.message; persist();
+    if (manual) toast(e.message);
+    console.warn('Household sync', e);
+    return false;
+  } finally {
+    cloudBusy = false; ui.cloudSyncing = false;
+    if (changed || ui.settingsOpen) safeRender(); else renderSyncStatus();
+  }
+}
+// Re-render unless someone is typing in the page — then wait until they leave the field.
+function safeRender() {
+  const a = document.activeElement;
+  if (a && a.closest && a.closest('#view') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { ui.renderPending = true; renderSyncStatus(); return; }
+  render();
+}
+document.addEventListener('focusout', () => { if (ui.renderPending) { ui.renderPending = false; setTimeout(() => { if (!document.activeElement?.closest?.('#view input, #view textarea, #view select')) render(); else ui.renderPending = true; }, 50); } });
+
+function householdCard() {
+  const c = state.settings.cloud || {};
+  const on = !!c.code;
+  const url = c.url || state.settings.widget?.url || state.settings.proxy || '';
+  return `<section class="card" id="household-card">
+    <div class="card-head"><h2>🔄 Sync between devices</h2><span class="pill">${on ? (c.error ? '⚠︎ Problem' : c.last ? 'Synced ' + timeAgo(c.last) : 'On') : 'Off'}</span></div>
+    ${on ? `
+      <p class="faint">Transactions, categories, budgets, goals and your bank connection stay the same on every device that uses this household code.</p>
+      ${c.error ? `<div class="note warn">${esc(c.error)}</div>` : ''}
+      <label class="field"><span>Household code — enter it on your other devices</span>
+        <div class="row"><input class="input code-input" id="hh-code-show" value="${ui.showCode ? esc(c.code) : '•••••-•••••-•••••-•••••-•••••'}" readonly>
+        <button class="btn small" style="flex:0 0 auto" data-act="hh-show">${ui.showCode ? 'Hide' : 'Show'}</button><button class="btn small" style="flex:0 0 auto" data-act="hh-copy">Copy</button></div>
+      </label>
+      <div class="btn-row"><button class="btn primary" data-act="hh-sync">Sync now</button><button class="btn danger" data-act="hh-stop">Stop syncing on this device</button></div>
+      <p class="faint" style="margin-top:10px">Keep the code private — anyone with it and your worker address can see your Tally data. It’s encrypted with this code before it leaves your device, so the worker can’t read it.</p>`
+    : `
+      <p class="faint">Keep your phone, your desktop and your wife’s phone showing the same transactions, categories, budgets and goals. Uses the same Cloudflare Worker as the widget (with its <code>TALLY_KV</code> storage).</p>
+      <label class="field"><span>Worker URL</span><input class="input" id="hh-url" placeholder="https://financeapp.yourname.workers.dev" value="${esc(url)}"></label>
+      <div class="hh-choice">
+        <div><b>First device</b><p class="faint">Start a household from the data on this device.</p><button class="btn primary" data-act="hh-start">Start syncing</button></div>
+        <div><b>Another device</b><p class="faint">Enter the code from your first device.</p>
+          <input class="input code-input" id="hh-join-code" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" autocapitalize="characters" spellcheck="false">
+          <button class="btn" style="margin-top:8px" data-act="hh-join">Join household</button></div>
+      </div>`}
+  </section>`;
+}
+async function householdAction(act) {
+  const c = (state.settings.cloud ||= { url: '', code: '', rev: 0, last: null, error: null });
+  if (act === 'hh-start' || act === 'hh-join') {
+    const url = ($('#hh-url')?.value || '').trim();
+    if (!/^(https:\/\/|http:\/\/localhost)/.test(url)) return toast('Paste your worker URL first (starts with https://)');
+    let code;
+    if (act === 'hh-join') {
+      const n = normCode($('#hh-join-code').value);
+      if (n.length !== 25) return toast('That code should be 25 letters and numbers');
+      code = n.match(/.{5}/g).join('-');
+      if (state.accounts.length && !state.demo && !confirmInline('Join this household? Anything already on this device will be merged into it.')) return;
+      if (state.demo) clearDemo();
+    } else code = newHouseholdCode();
+    Object.assign(c, { url, code, rev: 0, last: null, error: null });
+    persist(); render();
+    const ok = await cloudSync({ join: act === 'hh-join', manual: true });
+    if (!ok) { Object.assign(c, { code: '' }); persist(); render(); return; }
+    if (act === 'hh-start') { ui.showCode = true; render(); toast('Household started — copy the code to your other devices'); }
+    else { ui.settingsOpen = false; ui.tab = 'overview'; render(); maybeAutoSync(); }
+  }
+  if (act === 'hh-sync') cloudSync({ manual: true });
+  if (act === 'hh-show') { ui.showCode = !ui.showCode; render(); }
+  if (act === 'hh-copy') { try { await navigator.clipboard.writeText(c.code); toast('Household code copied'); } catch { ui.showCode = true; render(); toast('Select the code and copy it'); } }
+  if (act === 'hh-stop') {
+    if (!confirmInline('Stop syncing on this device? Your data stays here, it just won’t receive or send changes anymore.')) return;
+    try { const { space } = await cloudKeys(c.code); await idb.del('cloud-base:' + space); } catch {}
+    Object.assign(c, { code: '', rev: 0, last: null, error: null }); persist(); render();
+  }
+}
+
+/* =========================================================================
    Copilot import & comparison
    ========================================================================= */
 // Copilot's export columns: date, name, amount, status, category, parent category, excluded, type, account, account mask, note, recurring
@@ -1012,6 +1277,7 @@ function render() {
 function renderSyncStatus() {
   const el = $('#sync-status'), btn = $('#btn-sync');
   btn.classList.toggle('spinning', ui.syncing);
+  if (state && ui.cloudSyncing) { el.textContent = 'Syncing…'; return; }
   if (!state || !state.settings.sfAccess) { el.textContent = ''; return; }
   el.textContent = ui.syncing ? 'Syncing…' : (state.settings.lastSyncError ? '⚠︎ ' : '') + (state.settings.lastSync ? timeAgo(state.settings.lastSync) : '');
 }
@@ -1027,6 +1293,7 @@ function renderWelcome() {
         <button class="btn primary" data-act="start-connect">Connect accounts</button>
         <button class="btn" data-act="start-demo">Explore with sample data</button>
       </div>
+      <p style="margin-top:18px"><button class="link-btn" data-act="start-join">Already using Tally on another device? Join your household</button></p>
     </div>`;
 }
 
@@ -1671,6 +1938,8 @@ function renderSettings() {
       </details>
     </section>
 
+    ${householdCard()}
+
     <section class="card">
       <div class="card-head"><h2>Accounts</h2><button class="btn small" data-act="add-manual">+ Manual account</button></div>
       ${state.accounts.length ? state.accounts.map(a => `
@@ -2165,6 +2434,7 @@ document.addEventListener('click', async e => {
     case 'start-demo':
       if (state && !state.demo && state.accounts.length && !confirmInline('Replace your data with sample data? Download a backup first if you want to keep it.')) return;
       ui.settingsOpen = false; ui.tab = 'overview'; loadDemo(); break;
+    case 'start-join': state = freshState(); persist(); ui.settingsOpen = true; render(); setTimeout(() => $('#household-card')?.scrollIntoView({ block: 'start' }), 50); break;
     case 'start-connect':
       state = freshState(); save(); ui.settingsOpen = true; render(); break;
     case 'open-settings': ui.settingsOpen = true; render(); window.scrollTo(0, 0); break;
@@ -2197,6 +2467,7 @@ document.addEventListener('click', async e => {
     case 'sf-disconnect':
       if (!confirmInline('Disconnect SimpleFIN? Your existing accounts and transactions stay here. You can also revoke Tally’s access in SimpleFIN Bridge.')) return;
       state.settings.sfAccess = null; state.settings.lastSync = null; state.settings.lastSyncError = null; save(); render(); break;
+    case 'hh-start': case 'hh-join': case 'hh-sync': case 'hh-show': case 'hh-copy': case 'hh-stop': householdAction(act); break;
     case 'wg-genkey': {
       if ($('#wg-key').value && !confirmInline('Make a new key? You’ll need to update it on the worker and re-copy the widget script.')) return;
       $('#wg-key').value = newWidgetKey(); break;
@@ -2319,10 +2590,10 @@ function toast(msg) {
    ========================================================================= */
 if (state) { takeSnapshot(); save(); }
 render();
-maybeAutoSync();
-setTimeout(maybeCheckin, 600);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state) { maybeAutoSync(); render(); maybeCheckin(); } });
+(cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); setTimeout(maybeCheckin, 600); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state) { (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); safeRender(); maybeCheckin(); }); } });
 setInterval(() => state && maybeAutoSync(), 5 * 60000);
+setInterval(() => { if (state && document.visibilityState === 'visible') cloudSync(); }, 90000);
 window.addEventListener('online', () => state && maybeAutoSync());
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {

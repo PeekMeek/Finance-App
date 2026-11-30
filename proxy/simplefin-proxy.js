@@ -1,7 +1,8 @@
-// Tally's Cloudflare Worker. It does two small jobs and stores nothing else:
-//   1. Sync proxy  — lets Tally talk to SimpleFIN from a browser (only forwards to simplefin.org).
-//   2. Widget box  — holds one small budget summary (totals per category, no transactions or
-//                    account numbers) so the Scriptable home-screen widget can read it.
+// Tally's Cloudflare Worker. Three small jobs:
+//   1. SimpleFIN proxy — lets Tally talk to SimpleFIN from a browser (only forwards to simplefin.org).
+//   2. Widget box      — one small budget summary (totals per category) for the Scriptable widget.
+//   3. Household sync  — stores your Tally data *encrypted on your devices* with your household code.
+//                        The worker can't read it; it only keeps the latest copy and a revision number.
 //
 // Setup (dash.cloudflare.com):
 //   • Workers & Pages → your worker → Edit code → paste this file → Deploy.
@@ -19,7 +20,7 @@ export default {
     const cors = {
       'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
       'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Tally-Key',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Tally-Key, X-Base-Rev',
       'Access-Control-Max-Age': '86400',
       'Vary': 'Origin',
     };
@@ -45,6 +46,34 @@ export default {
         try { JSON.parse(text); } catch { return json({ error: 'Not JSON' }, 400); }
         await env.TALLY_KV.put('summary', text);
         return json({ ok: true });
+      }
+      return json({ error: 'Method not allowed' }, 405);
+    }
+
+    /* ---------- Household sync (encrypted blobs) ---------- */
+    const m = url.pathname.match(/^\/sync\/([a-f0-9]{40})$/);
+    if (m) {
+      if (origin !== ALLOWED_ORIGIN) return new Response('Forbidden', { status: 403 });
+      if (!env.TALLY_KV) return json({ error: 'Sync storage not set up on the worker (TALLY_KV binding).' }, 500);
+      const key = 'sync:' + m[1];
+      if (request.method === 'GET') {
+        const body = await env.TALLY_KV.get(key);
+        return body ? new Response(body, { headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }) : json({ error: 'empty' }, 404);
+      }
+      if (request.method === 'PUT') {
+        const text = await request.text();
+        if (text.length > 20_000_000) return json({ error: 'Too large' }, 413);
+        let env_;
+        try { env_ = JSON.parse(text); } catch { return json({ error: 'Not JSON' }, 400); }
+        if (!env_ || typeof env_.ct !== 'string' || typeof env_.iv !== 'string') return json({ error: 'Bad envelope' }, 400);
+        // Only accept a write made on top of the latest copy, so two devices can't overwrite each other.
+        const base = Number(request.headers.get('X-Base-Rev') || 0);
+        const current = await env.TALLY_KV.get(key);
+        const rev = current ? JSON.parse(current).rev || 0 : 0;
+        if (rev !== base) return json({ error: 'conflict', rev }, 409);
+        const next = { ...env_, rev: rev + 1, at: Date.now() };
+        await env.TALLY_KV.put(key, JSON.stringify(next));
+        return json({ ok: true, rev: next.rev });
       }
       return json({ error: 'Method not allowed' }, 405);
     }

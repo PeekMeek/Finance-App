@@ -84,3 +84,20 @@ Tally sends a small summary (budget totals per category, plus when it last synce
 - Large: total left, an overall bar and up to 8 rings.
 
 Ring colors: green = on pace, orange = spending faster than the month, red = over budget.
+
+## Sync between devices (phone, desktop, your wife's phone)
+Every device keeps its own full copy of Tally and exchanges changes through your Cloudflare Worker. Synced data: transactions, categories, budgets, goals, rules, net-worth history, your take-home pay and the SimpleFIN connection. Hide-amounts mode and the household code itself stay on each device.
+
+**Privacy:** each device encrypts the data with your household code (AES-256) before sending it. The Worker only stores the encrypted copy. Anyone who has the code and your Worker address can open it, so share the code only with devices in your household.
+
+**Setup**
+1. **Update the Worker** with the new `proxy/simplefin-proxy.js` and **Deploy**. It uses the same `TALLY_KV` storage as the widget, so there's nothing new to add.
+2. **First device (your phone):** ⚙ → **Sync between devices** → paste the Worker URL → **Start syncing** → **Copy** the household code.
+3. **Desktop and your wife's phone:** open Tally. On a brand-new device, tap *"Already using Tally on another device? Join your household"*; otherwise go to ⚙ → Sync between devices. Paste the Worker URL and the code → **Join household**.
+
+**How it behaves**
+- Tally syncs when it opens, when you switch back to it, about 4 seconds after any change, and every 90 seconds while it's open. There's also a **Sync now** button.
+- Changes from different devices are combined. If two devices change the *same* thing (e.g. the same budget amount), the device that syncs last wins.
+- New bank transactions come from SimpleFIN on whichever device opens first; the others get them through sync. The "last synced" time is shared, so the devices don't all ask SimpleFIN at once.
+- Cloudflare can take up to a minute to show a change everywhere, so another device may need a moment (or **Sync now**) to catch up.
+- **Stop syncing on this device** keeps the data on that device and just disconnects it from the household.
