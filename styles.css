@@ -419,3 +419,8 @@ table.cmp td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var
 .pace-stats .v { font-size: 18px; font-weight: 700; }
 .pace-stats .k { font-size: 11px; color: var(--ink-3); margin-top: 2px; line-height: 1.3; }
 .pace-note { text-align: center; margin-top: 10px; font-size: 12.5px; line-height: 1.5; }
+
+.per-day { font-size: 16px; font-weight: 700; margin-top: 2px; }
+.due-tag { font-size: 11px; font-weight: 600; color: var(--accent); background: var(--accent-soft); padding: 1px 7px; border-radius: 999px; margin-left: 4px; }
+.chart-tag.up { transform: translate(10px, calc(-100% - 8px)); }
+.chart-tag.flip.up { transform: translate(calc(-100% - 10px), calc(-100% - 8px)); }

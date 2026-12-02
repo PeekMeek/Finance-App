@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.11.0';
+const APP_VERSION = '1.12.0';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -34,7 +34,7 @@ const DEFAULT_CATEGORIES = [
   { id: 'misc',           name: 'Other',             emoji: '🙋', group: '',                budget: 50 },
   { id: 'household',      name: 'Home',              emoji: '🏡', group: 'Household',       budget: 100 },
   { id: 'utilities',      name: 'Utilities',         emoji: '🔌', group: 'Household',       budget: 300 },
-  { id: 'mortgage',       name: 'Mortgage',          emoji: '🔑', group: 'Household',       budget: 2350 },
+  { id: 'mortgage',       name: 'Mortgage',          emoji: '🔑', group: 'Household',       budget: 2350, dueDay: 1 },
   { id: 'groceries',      name: 'Groceries',         emoji: '🥑', group: 'Food & Drink',    budget: 600 },
   { id: 'eating-out',     name: 'Restaurants',       emoji: '🍔', group: 'Food & Drink',    budget: 100 },
   { id: 'shopping',       name: 'Shops',             emoji: '🛍️', group: 'Shopping',        budget: 200 },
@@ -104,6 +104,7 @@ function freshState() {
     demo: false,
     reviewMigrated: true,
     categoriesV2: true,
+    dueDaysV1: true,
     recurringIgnored: {},
     accounts: [],
     transactions: [],
@@ -142,6 +143,7 @@ function loadState() {
       st.reviewMigrated = true;
     }
     if (!st.categoriesV2) migrateToCopilotCategories(st);
+    if (!st.dueDaysV1) { const mc = st.categories.find(c => c.id === 'mortgage'); if (mc && !mc.dueDay) mc.dueDay = 1; st.dueDaysV1 = true; }
     return st;
   } catch (e) {
     console.error('Could not load saved data', e);
@@ -1340,14 +1342,26 @@ function spendingByDay(month) {
 }
 
 // This month's recurring bills that count toward the budget: already paid (actual day/amount) and still expected.
+function ordinal(n) { const s = ['th', 'st', 'nd', 'rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
 function billPlan(month) {
   const start = month + '-01', days = daysInMonth(parseISO(start)), end = `${month}-${pad(days)}`;
   const todayISO = isoDate(new Date());
   const isBudget = id => !['transfer', 'income'].includes(id) && !isExcluded(id);
   const paid = [], upcoming = [];
   const txns = monthTxns(month).filter(t => t.amount < 0 && isBudget(t.category) && !(t.goalId && goalById(t.goalId)));
+  const todayDay = new Date().getDate();
+  // 1) Categories you've given a due day (e.g. Mortgage on the 1st): expect the budgeted amount that day.
+  const dueCats = budgetCategories().filter(c => c.dueDay > 0);
+  for (const c of dueCats) {
+    const budget = budgetFor(c.id, month), day = Math.min(c.dueDay, days);
+    const paidAmt = txns.filter(t => t.category === c.id).reduce((s, t) => s - t.amount, 0);
+    if (paidAmt > 0) paid.push({ day, amount: paidAmt, name: c.name, emoji: c.emoji });
+    if (paidAmt < budget * 0.5 && budget - paidAmt > 0) upcoming.push({ day, amount: budget - paidAmt, name: c.name, emoji: c.emoji, overdue: day < todayDay });
+  }
+  const dueSet = new Set(dueCats.map(c => c.id));
+  // 2) Bills Tally spotted repeating, in other categories.
   for (const r of detectRecurring()) {
-    if (!isBudget(r.category)) continue;
+    if (!isBudget(r.category) || dueSet.has(r.category)) continue;
     for (const t of txns) if (merchantKey(t.desc) === r.key) paid.push({ day: +t.date.slice(8, 10), amount: -t.amount, name: r.name, emoji: cat(r.category).emoji });
     // Expected dates this month after the last payment seen.
     let d = r.next, guard = 0;
@@ -1357,7 +1371,7 @@ function billPlan(month) {
     };
     if (d < start) d = todayISO; // missed earlier — still expected this month
     while (d <= end && guard++ < 10) {
-      if (d >= start) upcoming.push({ day: Math.max(+d.slice(8, 10), d < todayISO ? new Date().getDate() : 1), amount: r.amount, name: r.name, emoji: cat(r.category).emoji, overdue: d < todayISO });
+      if (d >= start) upcoming.push({ day: +d.slice(8, 10), amount: r.amount, name: r.name, emoji: cat(r.category).emoji, overdue: d < todayISO });
       d = stepOnce(d);
     }
   }
@@ -1377,65 +1391,63 @@ function spendingCard() {
   const billsDue = upcoming.reduce((s, b) => s + b.amount, 0);
   const billsOn = d => bills.filter(b => b.day === d).reduce((s, b) => s + b.amount, 0);
 
-  // Budget pace: bills land on their own days, everything else spread evenly.
+  // Budget pace: each bill lands on its due day; the rest of the budget is spread evenly over the month.
   const flexBudget = Math.max(0, budgeted - billsTotal);
-  const smart = [0]; for (let d = 1; d <= days; d++) smart[d] = smart[d - 1] + flexBudget / days + billsOn(d);
-  // Projection: keep spending like you have so far (excluding bills), plus the bills still due.
-  const flexSpent = Math.max(0, spent - billsPaid);
-  const avgDay = flexSpent / today;
-  const proj = []; proj[today] = spent;
-  for (let d = today + 1; d <= days; d++) proj[d] = proj[d - 1] + avgDay + upcoming.filter(b => b.day === d).reduce((s, b) => s + b.amount, 0);
-  const projEnd = proj[days];
-  // What you can spend per day from today on and still finish on budget.
+  const pace = [0]; for (let d = 1; d <= days; d++) pace[d] = pace[d - 1] + flexBudget / days + billsOn(d);
+  // What's left for everyday spending, per day, after setting aside the bills still to come.
   const daysLeft = days - today + 1;
-  const canSpend = (budgeted - spent - billsDue) / daysLeft;
-  const planDay = flexBudget / days;
+  const perDay = (left - billsDue) / daysLeft;
+  // Bills that are due but haven't posted yet don't count as being "under".
+  const lateDue = upcoming.filter(b => b.overdue || b.day <= today).reduce((s, b) => s + b.amount, 0);
+  const vsPace = pace[today] - lateDue - spent;
 
-  const vsPace = smart[today] - spent;
-  const maxY = Math.max(budgeted, spent, projEnd, 1) * 1.08;
+  const maxY = Math.max(budgeted, spent, 1) * 1.08;
   const W = 600, H = 190, X = d => d / days * W, Y = v => H - 6 - v / maxY * (H - 16);
-  const path = (arr, from, to) => { let p = ''; for (let d = from; d <= to; d++) p += `${d === from ? 'M' : 'L'}${X(d).toFixed(1)},${Y(arr[d]).toFixed(1)}`; return p; };
+  let pacePath = `M0,${Y(0).toFixed(1)}`;
+  for (let d = 1; d <= days; d++) {
+    // Draw bills as a jump at the start of their day, then the even slope through the day.
+    const before = pace[d - 1], jump = billsOn(d);
+    if (jump) pacePath += `L${X(d - 1).toFixed(1)},${Y(before + jump).toFixed(1)}`;
+    pacePath += `L${X(d).toFixed(1)},${Y(pace[d]).toFixed(1)}`;
+  }
   let segs = '';
   for (let d = 1; d <= today; d++) {
-    const r = cum[d] / Math.max(1, smart[d]);
+    const notIn = upcoming.filter(b => b.day <= d && b.day <= today).reduce((x, b) => x + b.amount, 0); // late bills don't count as savings
+    const r = cum[d] / Math.max(1, pace[d] - notIn);
     const col = r <= 1 ? 'var(--good)' : r <= 1.12 ? 'var(--warn)' : 'var(--bad)';
     segs += `<line x1="${X(d - 1)}" y1="${Y(cum[d - 1])}" x2="${X(d)}" y2="${Y(cum[d])}" stroke="${col}" stroke-width="2.5" vector-effect="non-scaling-stroke" stroke-linecap="round"/>`;
   }
-  const projCol = projEnd <= budgeted ? 'var(--good)' : 'var(--bad)';
   const dotX = X(today) / W * 100, dotY = Y(spent) / H * 100;
-  const billMarks = bills.map(b => `<span class="bill-mark ${b.day <= today && !b.overdue ? 'paid' : ''}" style="left:${X(b.day) / W * 100}%" title="${esc(b.name)} · ${money(b.amount, { cents: false })} · ${b.day <= today && !b.overdue ? 'paid' : 'due'} the ${b.day}">${b.emoji}</span>`).join('');
+  const billMarks = bills.map(b => {
+    const isPaid = paid.includes(b);
+    return `<span class="bill-mark ${isPaid ? 'paid' : ''}" style="left:${X(b.day - 0.5) / W * 100}%" title="${esc(b.name)} · ${money(b.amount, { cents: false })} · ${isPaid ? 'paid' : b.overdue ? 'expected the ' + ordinal(b.day) + ' — not in yet' : 'due the ' + ordinal(b.day)}">${b.emoji}</span>`;
+  }).join('');
   const monthName = new Date().toLocaleDateString('en-US', { month: 'long' });
+  const late = upcoming.filter(b => b.overdue);
   return `<section class="card ov-card" style="order:1">
     <div class="ov-head"><h2>Monthly spending</h2><button class="card-link" data-act="goto" data-tab="transactions">Transactions ›</button></div>
     <div class="ov-center">
       <div class="ov-big num ${left < 0 ? 'neg' : ''}">${money(Math.abs(left), { cents: false })} ${left < 0 ? 'over' : 'left'}</div>
-      <div class="ov-sub num">${money(spent, { cents: false })} spent of ${money(budgeted, { cents: false })} budgeted</div>
+      <div class="per-day num ${perDay < 0 ? 'neg' : 'pos'}">${perDay < 0 ? `${money(-perDay * daysLeft, { cents: false })} short for the bills still due` : `${money(perDay, { cents: false })}/day for the rest of ${monthName}`}</div>
+      <div class="ov-sub num">${money(spent, { cents: false })} spent of ${money(budgeted, { cents: false })}${billsDue ? ` · ${money(billsDue, { cents: false })} in bills still to come` : ''}</div>
     </div>
     <div class="chart" style="height:${H}px">
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(budgeted)}" stroke="var(--ink-3)" stroke-width="1" stroke-dasharray="2 5" vector-effect="non-scaling-stroke" opacity=".7"/>
-        <path d="${path(smart, 0, days)}" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="6 5" vector-effect="non-scaling-stroke" opacity=".9"/>
-        ${today < days ? `<path d="${path(proj, today, days)}" fill="none" stroke="${projCol}" stroke-width="2" stroke-dasharray="1 5" stroke-linecap="round" vector-effect="non-scaling-stroke"/>` : ''}
+        <path d="${pacePath}" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="6 5" vector-effect="non-scaling-stroke"/>
         ${segs}
       </svg>
       <span class="chart-dot" style="left:${dotX}%;top:${dotY}%;--c:${vsPace >= 0 ? 'var(--good)' : 'var(--bad)'}"></span>
-      <span class="chart-tag num ${dotX > 55 ? 'flip' : ''}" style="left:${dotX}%;top:${dotY}%;background:${vsPace >= 0 ? 'var(--good)' : 'var(--bad)'}">${money(Math.abs(vsPace), { cents: false })} ${vsPace >= 0 ? 'under' : 'over'}</span>
+      <span class="chart-tag num ${dotX > 55 ? 'flip' : ''} ${dotY > 65 ? 'up' : ''}" style="left:${dotX}%;top:${dotY}%;background:${vsPace >= 0 ? 'var(--good)' : 'var(--bad)'}">${money(Math.abs(vsPace), { cents: false })} ${vsPace >= 0 ? 'under' : 'over'}</span>
       <div class="bill-row">${billMarks}</div>
     </div>
     <div class="chart-legend">
       <span><i class="lg-solid"></i>Spent</span>
-      <span><i class="lg-dash"></i>Budget pace${bills.length ? ' (bills on due dates)' : ''}</span>
-      <span><i class="lg-dot"></i>Even pace</span>
-      ${today < days ? `<span><i class="lg-proj" style="--c:${projCol}"></i>At your rate</span>` : ''}
-    </div>
-    <div class="pace-stats">
-      <div><div class="v num ${canSpend < 0 ? 'neg' : 'pos'}">${canSpend < 0 ? '−' : ''}${money(Math.abs(canSpend), { cents: false })}</div><div class="k">per day you can spend through ${monthName}</div></div>
-      <div><div class="v num">${money(avgDay, { cents: false })}</div><div class="k">your daily average so far${billsPaid ? ' (not counting bills)' : ''}</div></div>
-      <div><div class="v num">${money(planDay, { cents: false })}</div><div class="k">daily plan after bills</div></div>
+      <span><i class="lg-dash"></i>Budget pace (bills on their due days)</span>
     </div>
     <div class="faint pace-note">
-      ${today < days ? `At your current rate you’ll finish ${monthName} at <b class="num">${money(projEnd, { cents: false })}</b> — <b class="${projEnd <= budgeted ? 'pos' : 'neg'}">${money(Math.abs(budgeted - projEnd), { cents: false })} ${projEnd <= budgeted ? 'under' : 'over'}</b> budget.` : ''}
-      ${bills.length ? ` Bills: <b class="num">${money(billsPaid, { cents: false })}</b> paid${billsDue ? `, <b class="num">${money(billsDue, { cents: false })}</b> still due (${upcoming.map(b => esc(b.name)).slice(0, 3).join(', ')}${upcoming.length > 3 ? '…' : ''})` : ''}.` : ' Tally starts recognizing repeat bills once it has seen them twice.'}
+      ${bills.length ? `Bills this month: <b class="num">${money(billsPaid, { cents: false })}</b> paid${billsDue ? ` · <b class="num">${money(billsDue, { cents: false })}</b> to come` : ''}.` : ''}
+      ${late.length ? `<br>⚠︎ Not in yet: ${late.map(b => `${b.emoji} ${esc(b.name)} (due the ${ordinal(b.day)})`).join(', ')} — if it was paid as a transfer, set its category.` : ''}
+      <br><button class="link-btn" data-act="goto" data-tab="budget">Set due days for fixed bills</button> on the Budget page (tap a category).
     </div>
   </section>`;
 }
@@ -1912,11 +1924,11 @@ function categoryTreeCard(m, byCat, pace) {
   let html = '';
   for (const n of nodes) {
     if (n.type === 'single') {
-      html += row('', `data-act="edit-budget" data-id="${n.c.id}"`, `<i class="tr-dot" style="background:hsl(${catHue(n.c.id)} 75% 60%)"></i>`, `${n.c.emoji} ${esc(n.c.name)}`, n.s, n.b);
+      html += row('', `data-act="edit-budget" data-id="${n.c.id}"`, `<i class="tr-dot" style="background:hsl(${catHue(n.c.id)} 75% 60%)"></i>`, `${n.c.emoji} ${esc(n.c.name)}${n.c.dueDay ? ` <span class="due-tag">due ${ordinal(n.c.dueDay)}</span>` : ''}`, n.s, n.b);
     } else {
       const open = !ui.collapsed[n.name];
       html += row('tr-parent', `data-act="toggle-parent" data-name="${esc(n.name)}"`, `<span class="tr-caret">${open ? '▾' : '▸'}</span><span class="tr-count">${n.kids.length}</span>`, esc(n.name), n.s, n.b);
-      if (open) html += `<div class="tr-kids">${n.kids.map(k => row('tr-kid', `data-act="edit-budget" data-id="${k.c.id}"`, '', `${k.c.emoji} ${esc(k.c.name)}`, k.s, k.b)).join('')}</div>`;
+      if (open) html += `<div class="tr-kids">${n.kids.map(k => row('tr-kid', `data-act="edit-budget" data-id="${k.c.id}"`, '', `${k.c.emoji} ${esc(k.c.name)}${k.c.dueDay ? ` <span class="due-tag">due ${ordinal(k.c.dueDay)}</span>` : ''}`, k.s, k.b)).join('')}</div>`;
     }
   }
   return `<section class="card">
@@ -2312,6 +2324,9 @@ function editBudget(catId) {
       <label class="field"><span>Monthly budget</span><input class="input" name="amount" type="number" step="1" min="0" value="${c.excluded ? (c.budget || 0) : budgetFor(catId, m)}"></label>
       <label class="field"><span>Applies to</span><select class="input" name="scope"><option value="all">Every month</option><option value="month">${monthLabel(m)} only</option></select></label>
     </div>
+    <label class="field" id="due-field" ${c.excluded ? 'hidden' : ''}><span>Bill due day <span class="faint" style="font-weight:400">— optional, for fixed bills like a mortgage</span></span>
+      <select class="input" name="dueDay"><option value="">Not a fixed bill</option>${Array.from({ length: 31 }, (_, i) => `<option value="${i + 1}" ${c.dueDay === i + 1 ? 'selected' : ''}>The ${ordinal(i + 1)} of every month</option>`).join('')}</select>
+    </label>
     <div class="row">
       <label class="field"><span>Name</span><input class="input" name="name" value="${esc(c.name)}" required></label>
       <label class="field" style="flex:0 0 80px"><span>Emoji</span><input class="input" name="emoji" value="${esc(c.emoji)}" maxlength="4"></label>
@@ -2326,6 +2341,7 @@ function editBudget(catId) {
     form => {
       const f = Object.fromEntries(new FormData(form));
       c.excluded = !!f.excluded;
+      if (+f.dueDay > 0 && !c.excluded) c.dueDay = +f.dueDay; else delete c.dueDay;
       const amt = Math.max(0, +f.amount || 0);
       if (c.excluded) { c.name = f.name.trim(); c.emoji = f.emoji.trim() || c.emoji; c.group = 'Excluded'; save(); render(); return; }
       if (f.scope === 'month') { (state.budgetOverrides[m] ||= {})[catId] = amt; }
@@ -2334,7 +2350,7 @@ function editBudget(catId) {
       c.group = f.group.trim() === 'Excluded' ? '' : f.group.trim();
       save(); render();
     }, form => {
-      const sync = () => { const ex = form.excluded.checked; $('#budget-fields', form).hidden = ex; form.group.closest('.field').hidden = ex; };
+      const sync = () => { const ex = form.excluded.checked; $('#budget-fields', form).hidden = ex; $('#due-field', form).hidden = ex; form.group.closest('.field').hidden = ex; };
       form.excluded.addEventListener('change', sync); sync();
       form.addEventListener('click', e => { const r = e.target.closest('.txn'); if (r) { e.preventDefault(); $('#modal').close(); editTxn(r.dataset.id); } });
     },
