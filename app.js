@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.15.0';
+const APP_VERSION = '1.15.1';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -2372,7 +2372,10 @@ async function refreshHomeValue(a, { manual = false } = {}) {
   if (!base) { if (manual) toast('Home estimates need your worker — set it up under Sync or Widget first'); return; }
   try {
     const res = await fetch(`${base}/home-value?address=${encodeURIComponent(a.address)}`);
-    const d = await res.json().catch(() => ({}));
+    const text = await res.text();
+    let d = null; try { d = JSON.parse(text); } catch {}
+    // Older worker code doesn't know this address and answers in plain text.
+    if (!d) throw new Error(/target/i.test(text) || res.status === 400 || res.status === 404 ? 'Your worker needs the new code for home values — paste proxy/simplefin-proxy.js into Cloudflare and Deploy' : `Worker returned ${res.status}`);
     if (!res.ok || !d.price) throw new Error(d.error || `No estimate found for that address (${res.status})`);
     a.estimate = { price: d.price, low: d.low, high: d.high, at: d.at || Date.now(), source: d.source || 'RentCast' };
     a.balance = round2(d.price); a.balanceDate = Date.now();
