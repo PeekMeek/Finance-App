@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.13.0';
+const APP_VERSION = '1.15.0';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -18,6 +18,8 @@ const ACCOUNT_TYPES = {
   investment: { label: 'Investment',  group: 'invest', asset: true },
   loan:       { label: 'Loan',        group: 'debt',   asset: false },
   other:      { label: 'Other asset', group: 'other',  asset: true },
+  property:   { label: 'Home / real estate', group: 'home', asset: true },
+  homeloan:   { label: 'Mortgage loan', group: 'home', asset: false },
 };
 const GROUPS = {
   cash:   { label: 'Checking & savings', color: 'var(--c-cash)' },
@@ -25,6 +27,7 @@ const GROUPS = {
   invest: { label: 'Investments',        color: 'var(--c-invest)' },
   other:  { label: 'Other assets',       color: 'var(--c-other)' },
   debt:   { label: 'Credit cards & loans', color: 'var(--c-debt)' },
+  home:   { label: 'Real estate',        color: 'var(--c-home)' },
 };
 // Account types whose transactions count toward the budget.
 const SPENDING_TYPES = new Set(['checking', 'savings', 'credit']);
@@ -121,6 +124,7 @@ function freshState() {
       lastSyncError: null,
       privacy: false,
       includeRetirement: false, // retirement stays out of net worth unless switched on
+      includeHome: false,       // so does your home (value minus any mortgage loan)
       pay: null,                 // { amount, freq } — take-home pay per paycheck
       widget: { enabled: false, url: '', key: '', selected: [], showSynced: true, lastPush: null, lastError: null },
       cloud: { url: '', code: '', rev: 0, last: null, error: null }, // household sync — stays on this device
@@ -359,15 +363,17 @@ function autoCategory(t, account) {
    ========================================================================= */
 function visibleAccounts() { return state.accounts.filter(a => !a.hidden); }
 function totals() {
-  const t = { cash: 0, retire: 0, invest: 0, other: 0, debt: 0 };
+  const t = { cash: 0, retire: 0, invest: 0, other: 0, debt: 0, home: 0, homeDebt: 0 };
   for (const a of visibleAccounts()) {
     const g = ACCOUNT_TYPES[a.type]?.group || 'other';
-    if (g === 'debt') t.debt -= a.balance; // owed balances are negative
+    if (a.type === 'homeloan') t.homeDebt -= a.balance;
+    else if (g === 'debt') t.debt -= a.balance; // owed balances are negative
     else t[g] += a.balance;
   }
+  t.equity = t.home - t.homeDebt;
   t.assets = t.cash + t.retire + t.invest + t.other;
-  t.nwAll = t.assets - t.debt;
-  t.nw = state.settings.includeRetirement ? t.nwAll : t.nwAll - t.retire;
+  t.nwAll = t.assets - t.debt + t.equity;
+  t.nw = t.assets - t.debt - (state.settings.includeRetirement ? 0 : t.retire) + (state.settings.includeHome ? t.equity : 0);
   return t;
 }
 function snapNW(s) {
@@ -377,7 +383,7 @@ function takeSnapshot() {
   if (!state.accounts.length) return;
   const t = totals();
   const d = isoDate(new Date());
-  const snap = { d, nw: round2(t.nw), cash: round2(t.cash), retire: round2(t.retire), invest: round2(t.invest), other: round2(t.other), debt: round2(t.debt) };
+  const snap = { d, nw: round2(t.nw), cash: round2(t.cash), retire: round2(t.retire), invest: round2(t.invest), other: round2(t.other), debt: round2(t.debt), home: round2(t.home), homeDebt: round2(t.homeDebt) };
   const i = state.snapshots.findIndex(s => s.d === d);
   if (i >= 0) state.snapshots[i] = snap; else state.snapshots.push(snap);
   state.snapshots.sort((a, b) => a.d.localeCompare(b.d));
@@ -404,6 +410,7 @@ function monthSpending(month) {
   for (const t of monthTxns(month)) {
     if (t.category === 'transfer') continue;
     if (t.category === 'income') { income += t.amount; continue; }
+    if (t.amount >= 0) continue;                                              // budgets only track money going out
     if (t.excluded) { excludedTxns -= t.amount; continue; }                    // excluded one at a time
     if (t.goalId && goalById(t.goalId)) { fromGoals -= t.amount; continue; } // paid out of a savings goal
     const bucket = isExcluded(t.category) ? excluded : byCat;
@@ -702,7 +709,7 @@ function openCSVImport(file) {
    Data is encrypted here with the household code before it leaves the device.
    ========================================================================= */
 const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'categoriesV2', 'reviewMigrated'];
-const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'pay', 'widget'];
+const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget'];
 const DEVICE_ONLY_WIDGET = ['lastPush', 'lastError'];
 const B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -1134,7 +1141,7 @@ function showCopilotReport(res) {
   const months = [...new Set(res.rows.map(r => r.date.slice(0, 7)))].sort().reverse().slice(0, 6);
   const cp = {}, cpCat = {};
   for (const r of res.rows) {
-    if (r.excluded || !isSpend(r.accountId, r.category)) continue;
+    if (r.amount >= 0 || r.excluded || !isSpend(r.accountId, r.category)) continue;
     const m = r.date.slice(0, 7);
     cp[m] = (cp[m] || 0) - r.amount;
     ((cpCat[m] ||= {})[r.category] = (cpCat[m][r.category] || 0) - r.amount);
@@ -1142,7 +1149,7 @@ function showCopilotReport(res) {
   const tallyMonth = m => {
     const byCat = {};
     for (const t of state.transactions) {
-      if (!t.date.startsWith(m) || !res.accountIds.has(t.accountId) || !isSpend(t.accountId, t.category) || t.goalId || t.excluded) continue;
+      if (!t.date.startsWith(m) || !res.accountIds.has(t.accountId) || !isSpend(t.accountId, t.category) || t.goalId || t.excluded || t.amount >= 0) continue;
       byCat[t.category] = (byCat[t.category] || 0) - t.amount;
     }
     return byCat;
@@ -1333,7 +1340,7 @@ function spendingByDay(month) {
   const days = daysInMonth(parseISO(month + '-01'));
   const daily = new Array(days + 1).fill(0);
   for (const t of monthTxns(month)) {
-    if (t.excluded || t.category === 'transfer' || t.category === 'income' || isExcluded(t.category) || (t.goalId && goalById(t.goalId))) continue;
+    if (t.amount >= 0 || t.excluded || t.category === 'transfer' || t.category === 'income' || isExcluded(t.category) || (t.goalId && goalById(t.goalId))) continue;
     daily[+t.date.slice(8, 10)] -= t.amount;
   }
   const cum = [0]; for (let d = 1; d <= days; d++) cum[d] = cum[d - 1] + daily[d];
@@ -1453,8 +1460,10 @@ function spendingCard() {
 
 const NW_RANGES = { '1W': 7, '1M': 30, '3M': 91, YTD: null, '1Y': 365, ALL: 1e5 };
 function nwPoint(s) {
-  const assets = (s.cash || 0) + (s.invest || 0) + (s.other || 0) + (state.settings.includeRetirement ? (s.retire || 0) : 0);
-  return { assets, debt: s.debt || 0, nw: assets - (s.debt || 0) };
+  const inc = state.settings;
+  const assets = (s.cash || 0) + (s.invest || 0) + (s.other || 0) + (inc.includeRetirement ? (s.retire || 0) : 0) + (inc.includeHome ? (s.home || 0) : 0);
+  const debt = (s.debt || 0) + (inc.includeHome ? (s.homeDebt || 0) : 0);
+  return { assets, debt, nw: assets - debt };
 }
 function pctChange(from, to) {
   if (!from) return null;
@@ -1468,7 +1477,7 @@ function changeBadge(p, goodWhenUp) {
 }
 function netWorthCard() {
   const t = totals();
-  const nowPt = { assets: t.nw + t.debt, debt: t.debt, nw: t.nw };
+  const nowPt = nwPoint({ cash: t.cash, invest: t.invest, other: t.other, retire: t.retire, debt: t.debt, home: t.home, homeDebt: t.homeDebt });
   let days = NW_RANGES[ui.range] ?? 91;
   if (ui.range === 'YTD') days = Math.ceil((Date.now() - new Date(new Date().getFullYear(), 0, 1)) / 86400000);
   const cutoff = isoDate(new Date(Date.now() - days * 86400000)), todayISO = isoDate(new Date());
@@ -1494,11 +1503,12 @@ function netWorthCard() {
       <div class="ov-sub">${changeBadge(pctChange(first?.nw, t.nw), true)} <span class="faint">${ui.range === 'ALL' ? 'all time' : ui.range === 'YTD' ? 'this year' : 'past ' + ui.range}</span></div></div>
     <div class="nw-split">
       <div><div class="k">Assets</div><div class="v num">${money(nowPt.assets, { cents: false })}</div>${changeBadge(pctChange(first?.assets, nowPt.assets), true)}</div>
-      <div><div class="k">Debts</div><div class="v num">${money(t.debt, { cents: false })}</div>${changeBadge(pctChange(first?.debt, t.debt), false)}</div>
+      <div><div class="k">Debts</div><div class="v num">${money(nowPt.debt, { cents: false })}</div>${changeBadge(pctChange(first?.debt, nowPt.debt), false)}</div>
     </div>
     ${chart}
     <div class="range-tabs center">${Object.keys(NW_RANGES).map(r => `<button data-range="${r}" class="${ui.range === r ? 'active' : ''}">${r}</button>`).join('')}</div>
     ${t.retire > 0 ? `<div class="retire-toggle"><span class="faint">${state.settings.includeRetirement ? 'Includes' : 'Not including'} retirement <b class="num">${money(t.retire, { cents: false })}</b></span><button class="btn small" data-act="toggle-retire">${state.settings.includeRetirement ? 'Leave out' : 'Include'}</button></div>` : ''}
+    ${t.home > 0 || t.homeDebt > 0 ? `<div class="retire-toggle"><span class="faint">${state.settings.includeHome ? 'Includes' : 'Not including'} home ${t.homeDebt ? 'equity' : 'value'} <b class="num">${money(t.equity, { cents: false })}</b></span><button class="btn small" data-act="toggle-home">${state.settings.includeHome ? 'Leave out' : 'Include'}</button></div>` : ''}
   </section>`;
 }
 
@@ -1647,13 +1657,15 @@ function accountsCard() {
     ${t.cash > 0 && t.retire > 0 ? `<div class="split-bar"><div style="width:${t.cash / (t.cash + t.retire) * 100}%;background:var(--c-cash)"></div><div style="flex:1;background:var(--c-retire)"></div></div>
       <div class="pay-legend" style="margin-bottom:10px"><span><i style="background:var(--c-cash)"></i>Checking & savings <b class="num">${money(t.cash, { cents: false })}</b></span><span><i style="background:var(--c-retire)"></i>Retirement <b class="num">${money(t.retire, { cents: false })}</b>${state.settings.includeRetirement ? '' : ' · not in net worth'}</span></div>` : ''}
     <div class="acct-cols">
-    ${['cash', 'debt', 'retire', 'invest', 'other'].map(g => {
+    ${['cash', 'debt', 'retire', 'invest', 'home', 'other'].map(g => {
       const list = visibleAccounts().filter(a => ACCOUNT_TYPES[a.type].group === g);
       if (!list.length) return '';
       const sum = list.reduce((s, a) => s + a.balance, 0);
-      return `<div class="acct-group"><div class="card-head"><h3>${GROUPS[g].label}</h3><span class="num faint">${money(sum, { cents: false })}</span></div>${list.map(acctRow).join('')}</div>`;
+      const note = g === 'home' && !state.settings.includeHome ? ' <span class="faint" style="font-weight:400">· not in net worth</span>' : g === 'retire' && !state.settings.includeRetirement ? ' <span class="faint" style="font-weight:400">· not in net worth</span>' : '';
+      return `<div class="acct-group"><div class="card-head"><h3>${GROUPS[g].label}${note}</h3><span class="num faint">${money(sum, { cents: false })}</span></div>${list.map(acctRow).join('')}</div>`;
     }).join('')}
     </div>
+    ${visibleAccounts().some(a => a.type === 'property') ? '' : '<button class="link-btn" style="margin-top:8px" data-act="add-home">🏠 Add your home’s value</button>'}
   </section>`;
 }
 
@@ -1666,6 +1678,15 @@ function renderOverview() {
   </div>`;
 }
 function acctRow(a) {
+  if (a.type === 'property') {
+    const e = a.estimate;
+    const sub = [a.address && a.address !== a.name ? a.address : '', e ? `${e.source} estimate ${compact(e.low)}–${compact(e.high)} · ${timeAgo(e.at)}` : 'Value entered by you', a.autoValue ? 'updates monthly' : ''].filter(Boolean).join(' · ');
+    return `<div class="acct" data-act="edit-account" data-id="${a.id}" style="cursor:pointer">
+      <div class="acct-logo" style="background:var(--c-home)">🏠</div>
+      <div style="min-width:0"><div class="acct-name">${esc(acctName(a))}</div><div class="acct-sub">${esc(sub)}</div></div>
+      <div class="acct-bal num">${money(a.balance, { cents: false })}</div>
+    </div>`;
+  }
   const sub = [a.org, ACCOUNT_TYPES[a.type].label, a.source === 'csv' ? 'CSV import' : a.source === 'manual' ? 'Manual' : a.balanceDate ? 'updated ' + timeAgo(a.balanceDate) : ''].filter(Boolean).join(' · ');
   return `<div class="acct" data-act="edit-account" data-id="${a.id}" style="cursor:pointer">
     <div class="acct-logo" style="background:${orgColor(a.org || a.name)}">${esc(initials(a.org || a.name))}</div>
@@ -2038,7 +2059,7 @@ function renderSettings() {
     ${householdCard()}
 
     <section class="card">
-      <div class="card-head"><h2>Accounts</h2><button class="btn small" data-act="add-manual">+ Manual account</button></div>
+      <div class="card-head"><h2>Accounts</h2><div class="btn-row"><button class="btn small" data-act="add-home">🏠 Home</button><button class="btn small" data-act="add-manual">+ Manual account</button></div></div>
       ${state.accounts.length ? state.accounts.map(a => `
         <div class="settings-acct">
           <div><div class="acct-name">${esc(acctName(a))} ${a.hidden ? '<span class="pill">hidden</span>' : ''}</div><div class="acct-sub">${esc([a.org, a.source === 'simplefin' ? 'SimpleFIN' : a.source === 'csv' ? 'CSV' : a.source === 'demo' ? 'Sample' : 'Manual'].filter(Boolean).join(' · '))} · <span class="num">${money(a.balance)}</span></div></div>
@@ -2262,6 +2283,7 @@ function addTxn() {
 function editAccount(id) {
   const a = acct(id);
   if (!a) return;
+  if (a.type === 'property') return editHome(a);
   const balanceEditable = a.source !== 'simplefin';
   const isDebt = !ACCOUNT_TYPES[a.type].asset;
   openModal(`
@@ -2299,6 +2321,71 @@ function editAccount(id) {
     });
 }
 function confirmInline(msg) { return window.confirm(msg); }
+
+/* ---------- Home value ---------- */
+function workerUrl() { return state.settings.cloud?.url || state.settings.widget?.url || normalizeWorkerUrl(state.settings.proxy) || ''; }
+function editHome(a) {
+  const e = a?.estimate;
+  openModal(`
+    <h2>🏠 ${a ? esc(acctName(a)) : 'Add your home'}</h2>
+    <p class="faint">Your home is tracked on its own and left out of net worth unless you choose to include it (Overview → Net worth).</p>
+    <label class="field"><span>Address</span><input class="input" name="address" value="${esc(a?.address || '')}" placeholder="123 Main St, Westland, MI 48185" required autocomplete="street-address"></label>
+    <label class="field"><span>Name (optional)</span><input class="input" name="name" value="${esc(a ? (a.nickname || a.name) : '')}" placeholder="Home"></label>
+    <label class="field"><span>Current value</span><input class="input" name="value" type="number" step="1" min="0" value="${a ? Math.round(a.balance) : ''}" placeholder="Leave blank to look it up"></label>
+    ${e ? `<div class="note">${e.source} estimate <b class="num">${money(e.price, { cents: false })}</b> (likely ${money(e.low, { cents: false })}–${money(e.high, { cents: false })}) · checked ${timeAgo(e.at)}</div>` : ''}
+    <label class="check"><input type="checkbox" name="autoValue" ${!a || a.autoValue ? 'checked' : ''}> Update the estimate automatically each month <span class="faint">(RentCast, through your worker)</span></label>
+    <div class="modal-actions">
+      ${a ? '<button class="btn danger" value="delete" formnovalidate>Remove</button><button class="btn" value="refresh" formnovalidate>Check value now</button><span class="spacer"></span>' : ''}
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" value="ok">${a ? 'Save' : 'Add home'}</button>
+    </div>`,
+    form => {
+      const f = Object.fromEntries(new FormData(form));
+      const address = f.address.trim();
+      let h = a;
+      if (!h) {
+        if (state.demo) clearDemo();
+        h = { id: uid(), source: 'manual', type: 'property', org: '', balance: 0, hidden: false, balanceDate: Date.now() };
+        state.accounts.push(h);
+      }
+      const changedAddress = h.address !== address;
+      h.address = address;
+      h.name = f.name.trim() || address.split(',')[0] || 'Home';
+      h.nickname = '';
+      h.autoValue = !!f.autoValue;
+      if (f.value !== '' && +f.value !== Math.round(h.balance)) { h.balance = round2(+f.value); h.balanceDate = Date.now(); }
+      if (changedAddress) delete h.estimate;
+      takeSnapshot(); save(); render();
+      if ((f.value === '' || changedAddress) && h.autoValue) refreshHomeValue(h, { manual: true });
+    }, null,
+    v => {
+      if (v === 'refresh') { refreshHomeValue(a, { manual: true }); return; }
+      if (v === 'delete') {
+        if (!confirmInline('Remove your home from Tally?')) return false;
+        state.accounts = state.accounts.filter(x => x.id !== a.id); takeSnapshot(); save(); render();
+      }
+    });
+}
+async function refreshHomeValue(a, { manual = false } = {}) {
+  if (!a || !a.address) return;
+  const base = workerUrl();
+  if (!base) { if (manual) toast('Home estimates need your worker — set it up under Sync or Widget first'); return; }
+  try {
+    const res = await fetch(`${base}/home-value?address=${encodeURIComponent(a.address)}`);
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.price) throw new Error(d.error || `No estimate found for that address (${res.status})`);
+    a.estimate = { price: d.price, low: d.low, high: d.high, at: d.at || Date.now(), source: d.source || 'RentCast' };
+    a.balance = round2(d.price); a.balanceDate = Date.now();
+    takeSnapshot(); save(); render();
+    if (manual) toast(`Estimated value: ${money(d.price, { cents: false })}`);
+  } catch (e) {
+    if (manual) toast(e.message === 'Failed to fetch' ? 'Couldn’t reach your worker' : e.message);
+  }
+}
+function maybeRefreshHomes() {
+  if (!state || state.demo) return;
+  for (const a of state.accounts) if (a.type === 'property' && a.autoValue && a.address && (!a.estimate || Date.now() - a.estimate.at > 30 * 86400000)) refreshHomeValue(a);
+}
 
 function addManualAccount() {
   openModal(`
@@ -2559,6 +2646,11 @@ document.addEventListener('click', async e => {
     case 'close-settings': ui.settingsOpen = false; render(); break;
     case 'goto': ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); break;
     case 'sync': syncNow(); break;
+    case 'toggle-home':
+      state.settings.includeHome = !state.settings.includeHome; save(); render();
+      toast(state.settings.includeHome ? 'Home included in net worth' : 'Home left out of net worth'); break;
+    case 'add-home': editHome(null); break;
+    case 'refresh-home': refreshHomeValue(acct(id), { manual: true }); break;
     case 'toggle-retire':
       state.settings.includeRetirement = !state.settings.includeRetirement; save(); render();
       toast(state.settings.includeRetirement ? 'Retirement included in net worth' : 'Retirement left out of net worth'); break;
@@ -2709,7 +2801,7 @@ function toast(msg) {
    ========================================================================= */
 if (state) { takeSnapshot(); save(); }
 render();
-(cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); setTimeout(maybeCheckin, 600); });
+(cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); maybeRefreshHomes(); setTimeout(maybeCheckin, 600); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state) { (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); safeRender(); maybeCheckin(); }); } });
 setInterval(() => state && maybeAutoSync(), 5 * 60000);
 setInterval(() => { if (state && document.visibilityState === 'visible') cloudSync(); }, 90000);

@@ -101,3 +101,13 @@ Every device keeps its own full copy of Tally and exchanges changes through your
 - New bank transactions come from SimpleFIN on whichever device opens first; the others get them through sync. The "last synced" time is shared, so the devices don't all ask SimpleFIN at once.
 - Cloudflare can take up to a minute to show a change everywhere, so another device may need a moment (or **Sync now**) to catch up.
 - **Stop syncing on this device** keeps the data on that device and just disconnects it from the household.
+
+## Home value
+Add your home under Overview → Accounts → **🏠 Add your home's value** (or ⚙ → Accounts → 🏠 Home). It shows under **Real estate** and is left out of net worth until you tap **Include** on the Net worth card, the same as retirement. If you add a **Mortgage loan** account, it's grouped with the home, so net worth uses your equity (value minus loan).
+
+**Automatic monthly estimate (optional, free):**
+1. Create a free account at app.rentcast.io/app/api, choose the free **Developer** plan (50 requests/month), and copy your API key.
+2. Cloudflare → financeapp → Settings → Variables and Secrets → **Add → Secret**, name `RENTCAST_KEY`, paste the key → **Deploy**.
+3. Update the worker code with the new `proxy/simplefin-proxy.js` (one more route) → **Deploy**.
+
+Tally then checks the value once a month: about one lookup a month, and the worker caches results for a week. Your address goes only to RentCast, through your worker. You can always type a value yourself instead.

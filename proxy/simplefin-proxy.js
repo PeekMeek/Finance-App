@@ -1,6 +1,7 @@
 // Tally's Cloudflare Worker. Three small jobs:
 //   1. SimpleFIN proxy — lets Tally talk to SimpleFIN from a browser (only forwards to simplefin.org).
 //   2. Widget box      — one small budget summary (totals per category) for the Scriptable widget.
+//   4. Home value      — monthly home estimate from RentCast (needs the RENTCAST_KEY secret).
 //   3. Household sync  — stores your Tally data *encrypted on your devices* with your household code.
 //                        The worker can't read it; it only keeps the latest copy and a revision number.
 //
@@ -76,6 +77,25 @@ export default {
         return json({ ok: true, rev: next.rev });
       }
       return json({ error: 'Method not allowed' }, 405);
+    }
+
+    /* ---------- Home value (RentCast estimate, cached a week) ---------- */
+    if (url.pathname === '/home-value') {
+      if (origin !== ALLOWED_ORIGIN) return new Response('Forbidden', { status: 403 });
+      if (!env.RENTCAST_KEY) return json({ error: 'Home estimates aren’t set up on the worker yet (add the RENTCAST_KEY secret).' }, 500);
+      const address = (url.searchParams.get('address') || '').trim();
+      if (address.length < 8 || address.length > 200) return json({ error: 'Enter the full street address' }, 400);
+      const ck = 'home:' + address.toLowerCase().replace(/\s+/g, ' ');
+      if (env.TALLY_KV) {
+        const hit = await env.TALLY_KV.get(ck);
+        if (hit) { const o = JSON.parse(hit); if (Date.now() - o.at < 7 * 86400000) return json({ ...o, cached: true }); }
+      }
+      const r = await fetch('https://api.rentcast.io/v1/avm/value?address=' + encodeURIComponent(address), { headers: { 'X-Api-Key': env.RENTCAST_KEY, Accept: 'application/json' } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.price) return json({ error: d.message || `RentCast couldn’t value that address (${r.status})` }, 502);
+      const out = { price: d.price, low: d.priceRangeLow, high: d.priceRangeHigh, at: Date.now(), source: 'RentCast' };
+      if (env.TALLY_KV) await env.TALLY_KV.put(ck, JSON.stringify(out));
+      return json(out);
     }
 
     /* ---------- SimpleFIN proxy ---------- */
