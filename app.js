@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.10.0';
+const APP_VERSION = '1.11.0';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -1339,23 +1339,72 @@ function spendingByDay(month) {
   return { days, cum };
 }
 
+// This month's recurring bills that count toward the budget: already paid (actual day/amount) and still expected.
+function billPlan(month) {
+  const start = month + '-01', days = daysInMonth(parseISO(start)), end = `${month}-${pad(days)}`;
+  const todayISO = isoDate(new Date());
+  const isBudget = id => !['transfer', 'income'].includes(id) && !isExcluded(id);
+  const paid = [], upcoming = [];
+  const txns = monthTxns(month).filter(t => t.amount < 0 && isBudget(t.category) && !(t.goalId && goalById(t.goalId)));
+  for (const r of detectRecurring()) {
+    if (!isBudget(r.category)) continue;
+    for (const t of txns) if (merchantKey(t.desc) === r.key) paid.push({ day: +t.date.slice(8, 10), amount: -t.amount, name: r.name, emoji: cat(r.category).emoji });
+    // Expected dates this month after the last payment seen.
+    let d = r.next, guard = 0;
+    const stepOnce = iso => {
+      if (typeof r.step === 'number') return addDaysISO(iso, r.step);
+      const x = parseISO(iso); x.setMonth(x.getMonth() + (r.step === 'm' ? 1 : r.step === 'q' ? 3 : 12)); return isoDate(x);
+    };
+    if (d < start) d = todayISO; // missed earlier — still expected this month
+    while (d <= end && guard++ < 10) {
+      if (d >= start) upcoming.push({ day: Math.max(+d.slice(8, 10), d < todayISO ? new Date().getDate() : 1), amount: r.amount, name: r.name, emoji: cat(r.category).emoji, overdue: d < todayISO });
+      d = stepOnce(d);
+    }
+  }
+  return { paid, upcoming, days };
+}
+
 function spendingCard() {
   const month = monthKey(new Date()), today = new Date().getDate();
   const budgeted = state.categories.reduce((s, c) => s + budgetFor(c.id, month), 0);
   const { days, cum } = spendingByDay(month);
   const spent = cum[today];
   const left = budgeted - spent;
-  const paceToday = budgeted * today / days;
-  const vsPace = paceToday - spent;
-  const maxY = Math.max(budgeted, spent, 1) * 1.08;
+  const { paid, upcoming } = billPlan(month);
+  const bills = [...paid, ...upcoming];
+  const billsTotal = bills.reduce((s, b) => s + b.amount, 0);
+  const billsPaid = paid.reduce((s, b) => s + b.amount, 0);
+  const billsDue = upcoming.reduce((s, b) => s + b.amount, 0);
+  const billsOn = d => bills.filter(b => b.day === d).reduce((s, b) => s + b.amount, 0);
+
+  // Budget pace: bills land on their own days, everything else spread evenly.
+  const flexBudget = Math.max(0, budgeted - billsTotal);
+  const smart = [0]; for (let d = 1; d <= days; d++) smart[d] = smart[d - 1] + flexBudget / days + billsOn(d);
+  // Projection: keep spending like you have so far (excluding bills), plus the bills still due.
+  const flexSpent = Math.max(0, spent - billsPaid);
+  const avgDay = flexSpent / today;
+  const proj = []; proj[today] = spent;
+  for (let d = today + 1; d <= days; d++) proj[d] = proj[d - 1] + avgDay + upcoming.filter(b => b.day === d).reduce((s, b) => s + b.amount, 0);
+  const projEnd = proj[days];
+  // What you can spend per day from today on and still finish on budget.
+  const daysLeft = days - today + 1;
+  const canSpend = (budgeted - spent - billsDue) / daysLeft;
+  const planDay = flexBudget / days;
+
+  const vsPace = smart[today] - spent;
+  const maxY = Math.max(budgeted, spent, projEnd, 1) * 1.08;
   const W = 600, H = 190, X = d => d / days * W, Y = v => H - 6 - v / maxY * (H - 16);
+  const path = (arr, from, to) => { let p = ''; for (let d = from; d <= to; d++) p += `${d === from ? 'M' : 'L'}${X(d).toFixed(1)},${Y(arr[d]).toFixed(1)}`; return p; };
   let segs = '';
   for (let d = 1; d <= today; d++) {
-    const r = cum[d] / Math.max(1, budgeted * d / days);
+    const r = cum[d] / Math.max(1, smart[d]);
     const col = r <= 1 ? 'var(--good)' : r <= 1.12 ? 'var(--warn)' : 'var(--bad)';
     segs += `<line x1="${X(d - 1)}" y1="${Y(cum[d - 1])}" x2="${X(d)}" y2="${Y(cum[d])}" stroke="${col}" stroke-width="2.5" vector-effect="non-scaling-stroke" stroke-linecap="round"/>`;
   }
+  const projCol = projEnd <= budgeted ? 'var(--good)' : 'var(--bad)';
   const dotX = X(today) / W * 100, dotY = Y(spent) / H * 100;
+  const billMarks = bills.map(b => `<span class="bill-mark ${b.day <= today && !b.overdue ? 'paid' : ''}" style="left:${X(b.day) / W * 100}%" title="${esc(b.name)} · ${money(b.amount, { cents: false })} · ${b.day <= today && !b.overdue ? 'paid' : 'due'} the ${b.day}">${b.emoji}</span>`).join('');
+  const monthName = new Date().toLocaleDateString('en-US', { month: 'long' });
   return `<section class="card ov-card" style="order:1">
     <div class="ov-head"><h2>Monthly spending</h2><button class="card-link" data-act="goto" data-tab="transactions">Transactions ›</button></div>
     <div class="ov-center">
@@ -1364,13 +1413,30 @@ function spendingCard() {
     </div>
     <div class="chart" style="height:${H}px">
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(budgeted)}" stroke="var(--ink-3)" stroke-width="1" stroke-dasharray="4 5" vector-effect="non-scaling-stroke"/>
+        <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(budgeted)}" stroke="var(--ink-3)" stroke-width="1" stroke-dasharray="2 5" vector-effect="non-scaling-stroke" opacity=".7"/>
+        <path d="${path(smart, 0, days)}" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="6 5" vector-effect="non-scaling-stroke" opacity=".9"/>
+        ${today < days ? `<path d="${path(proj, today, days)}" fill="none" stroke="${projCol}" stroke-width="2" stroke-dasharray="1 5" stroke-linecap="round" vector-effect="non-scaling-stroke"/>` : ''}
         ${segs}
       </svg>
       <span class="chart-dot" style="left:${dotX}%;top:${dotY}%;--c:${vsPace >= 0 ? 'var(--good)' : 'var(--bad)'}"></span>
       <span class="chart-tag num ${dotX > 55 ? 'flip' : ''}" style="left:${dotX}%;top:${dotY}%;background:${vsPace >= 0 ? 'var(--good)' : 'var(--bad)'}">${money(Math.abs(vsPace), { cents: false })} ${vsPace >= 0 ? 'under' : 'over'}</span>
+      <div class="bill-row">${billMarks}</div>
     </div>
-    <div class="faint" style="text-align:center;margin-top:6px">Dotted line = steady pace to spend exactly your budget</div>
+    <div class="chart-legend">
+      <span><i class="lg-solid"></i>Spent</span>
+      <span><i class="lg-dash"></i>Budget pace${bills.length ? ' (bills on due dates)' : ''}</span>
+      <span><i class="lg-dot"></i>Even pace</span>
+      ${today < days ? `<span><i class="lg-proj" style="--c:${projCol}"></i>At your rate</span>` : ''}
+    </div>
+    <div class="pace-stats">
+      <div><div class="v num ${canSpend < 0 ? 'neg' : 'pos'}">${canSpend < 0 ? '−' : ''}${money(Math.abs(canSpend), { cents: false })}</div><div class="k">per day you can spend through ${monthName}</div></div>
+      <div><div class="v num">${money(avgDay, { cents: false })}</div><div class="k">your daily average so far${billsPaid ? ' (not counting bills)' : ''}</div></div>
+      <div><div class="v num">${money(planDay, { cents: false })}</div><div class="k">daily plan after bills</div></div>
+    </div>
+    <div class="faint pace-note">
+      ${today < days ? `At your current rate you’ll finish ${monthName} at <b class="num">${money(projEnd, { cents: false })}</b> — <b class="${projEnd <= budgeted ? 'pos' : 'neg'}">${money(Math.abs(budgeted - projEnd), { cents: false })} ${projEnd <= budgeted ? 'under' : 'over'}</b> budget.` : ''}
+      ${bills.length ? ` Bills: <b class="num">${money(billsPaid, { cents: false })}</b> paid${billsDue ? `, <b class="num">${money(billsDue, { cents: false })}</b> still due (${upcoming.map(b => esc(b.name)).slice(0, 3).join(', ')}${upcoming.length > 3 ? '…' : ''})` : ''}.` : ' Tally starts recognizing repeat bills once it has seen them twice.'}
+    </div>
   </section>`;
 }
 
@@ -1516,7 +1582,7 @@ function detectRecurring() {
     let next;
     if (typeof step === 'number') next = addDaysISO(last.date, step);
     else { const d = parseISO(last.date); d.setMonth(d.getMonth() + (step === 'm' ? 1 : step === 'q' ? 3 : 12)); next = isoDate(d); }
-    out.push({ key: k, name: prettyDesc(last.desc), freq, amount: -last.amount, next, category: last.category, last: last.date });
+    out.push({ key: k, name: prettyDesc(last.desc), freq, step, amount: -last.amount, next, category: last.category, last: last.date });
   }
   return out.sort((a, b) => a.next.localeCompare(b.next));
 }

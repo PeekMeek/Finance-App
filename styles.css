@@ -403,3 +403,19 @@ table.cmp td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var
 
 .goal-pill { background: var(--accent-soft); color: var(--accent); }
 .goal-spent { cursor: pointer; font-size: 13px; background: var(--bad-soft); padding: 6px 10px; border-radius: 10px; }
+
+/* spending chart extras */
+.bill-row { position: absolute; left: 0; right: 0; bottom: -18px; height: 16px; }
+.bill-mark { position: absolute; transform: translateX(-50%); font-size: 11px; line-height: 16px; opacity: .55; filter: grayscale(.6); cursor: default; }
+.bill-mark.paid { opacity: 1; filter: none; }
+.chart-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 14px; margin-top: 26px; font-size: 12px; color: var(--ink-3); }
+.chart-legend i { display: inline-block; width: 18px; height: 0; margin-right: 6px; vertical-align: middle; }
+.lg-solid { border-top: 2.5px solid var(--good); }
+.lg-dash { border-top: 1.5px dashed var(--accent); }
+.lg-dot { border-top: 1.5px dotted var(--ink-3); }
+.lg-proj { border-top: 2.5px dotted var(--c); }
+.pace-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; text-align: center; }
+.pace-stats > div { background: var(--surface-2); border-radius: 12px; padding: 10px 6px; }
+.pace-stats .v { font-size: 18px; font-weight: 700; }
+.pace-stats .k { font-size: 11px; color: var(--ink-3); margin-top: 2px; line-height: 1.3; }
+.pace-note { text-align: center; margin-top: 10px; font-size: 12.5px; line-height: 1.5; }
