@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.12.0';
+const APP_VERSION = '1.13.0';
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -136,6 +136,8 @@ function loadState() {
     const st = { ...base, ...s, settings: { ...base.settings, ...(s.settings || {}) } };
     st.settings.widget = { ...base.settings.widget, ...(st.settings.widget || {}) };
     st.settings.cloud = { ...base.settings.cloud, ...(st.settings.cloud || {}) };
+    // One-time updates: check what was actually saved (the defaults above already say "done").
+    st.reviewMigrated = !!s.reviewMigrated; st.categoriesV2 = !!s.categoriesV2; st.dueDaysV1 = !!s.dueDaysV1;
     if (!st.reviewMigrated) {
       // Everything older than a week counts as already looked at.
       const cutoff = isoDate(new Date(Date.now() - 7 * 86400000));
@@ -398,15 +400,16 @@ function monthTxns(month) {
 // byCat holds budgeted spending only; excluded categories (e.g. work expenses) are tallied separately.
 function monthSpending(month) {
   const byCat = {}, excluded = {};
-  let income = 0, fromGoals = 0;
+  let income = 0, fromGoals = 0, excludedTxns = 0;
   for (const t of monthTxns(month)) {
     if (t.category === 'transfer') continue;
     if (t.category === 'income') { income += t.amount; continue; }
+    if (t.excluded) { excludedTxns -= t.amount; continue; }                    // excluded one at a time
     if (t.goalId && goalById(t.goalId)) { fromGoals -= t.amount; continue; } // paid out of a savings goal
     const bucket = isExcluded(t.category) ? excluded : byCat;
     bucket[t.category] = (bucket[t.category] || 0) - t.amount; // outflow is negative → positive spend
   }
-  return { byCat, excluded, income, fromGoals };
+  return { byCat, excluded, income, fromGoals, excludedTxns };
 }
 
 /* =========================================================================
@@ -1016,12 +1019,6 @@ function copilotCategoryId(row, created) {
     }
     id = c.id;
   }
-  // Excluded in Copilot but sitting in a normal category → keep it out of the budget here too.
-  if (row.excluded && !isExcluded(id)) {
-    let ex = state.categories.find(x => x.excluded && x.name === 'Excluded');
-    if (!ex) { ex = { id: 'c-' + uid(), name: 'Excluded', emoji: '🚫', group: 'Excluded', budget: 0, excluded: true }; state.categories.push(ex); created.push('Excluded'); }
-    id = ex.id;
-  }
   return id;
 }
 
@@ -1104,7 +1101,8 @@ function runCopilotImport(recs, sign, map, opt) {
     res.accountIds.add(target);
     const amount = round2(sign * r.raw);
     const catId = copilotCategoryId(r, created);
-    res.rows.push({ accountId: target, date: r.date, amount, category: catId });
+    const exTxn = r.excluded && !isExcluded(catId); // excluded on its own in Copilot
+    res.rows.push({ accountId: target, date: r.date, amount, category: catId, excluded: exTxn });
     const pool = (byAcct[target] ||= []);
     let best = null, bestD = 99;
     for (const t of pool) {
@@ -1114,11 +1112,12 @@ function runCopilotImport(recs, sign, map, opt) {
     }
     if (best) {
       used.add(best.id); res.matched++;
-      if (opt.useCats && best.category !== catId) { best.category = catId; res.recategorized++; }
+      if (opt.useCats && (best.category !== catId || !!best.excluded !== exTxn)) { best.category = catId; if (exTxn) best.excluded = true; else delete best.excluded; res.recategorized++; }
       if (opt.markReviewed) best.reviewed = true;
       if (r.note && !best.note) best.note = r.note;
     } else if (opt.addMissing) {
       const t = { id: 'cp:' + uid(), accountId: target, source: 'copilot', date: r.date, amount, desc: r.name, pending: r.pending, note: r.note, category: catId, reviewed: true };
+      if (exTxn) t.excluded = true;
       state.transactions.push(t); pool.push(t); used.add(t.id); res.added++;
     }
   }
@@ -1135,7 +1134,7 @@ function showCopilotReport(res) {
   const months = [...new Set(res.rows.map(r => r.date.slice(0, 7)))].sort().reverse().slice(0, 6);
   const cp = {}, cpCat = {};
   for (const r of res.rows) {
-    if (!isSpend(r.accountId, r.category)) continue;
+    if (r.excluded || !isSpend(r.accountId, r.category)) continue;
     const m = r.date.slice(0, 7);
     cp[m] = (cp[m] || 0) - r.amount;
     ((cpCat[m] ||= {})[r.category] = (cpCat[m][r.category] || 0) - r.amount);
@@ -1143,7 +1142,7 @@ function showCopilotReport(res) {
   const tallyMonth = m => {
     const byCat = {};
     for (const t of state.transactions) {
-      if (!t.date.startsWith(m) || !res.accountIds.has(t.accountId) || !isSpend(t.accountId, t.category) || t.goalId) continue;
+      if (!t.date.startsWith(m) || !res.accountIds.has(t.accountId) || !isSpend(t.accountId, t.category) || t.goalId || t.excluded) continue;
       byCat[t.category] = (byCat[t.category] || 0) - t.amount;
     }
     return byCat;
@@ -1334,7 +1333,7 @@ function spendingByDay(month) {
   const days = daysInMonth(parseISO(month + '-01'));
   const daily = new Array(days + 1).fill(0);
   for (const t of monthTxns(month)) {
-    if (t.category === 'transfer' || t.category === 'income' || isExcluded(t.category) || (t.goalId && goalById(t.goalId))) continue;
+    if (t.excluded || t.category === 'transfer' || t.category === 'income' || isExcluded(t.category) || (t.goalId && goalById(t.goalId))) continue;
     daily[+t.date.slice(8, 10)] -= t.amount;
   }
   const cum = [0]; for (let d = 1; d <= days; d++) cum[d] = cum[d - 1] + daily[d];
@@ -1348,7 +1347,7 @@ function billPlan(month) {
   const todayISO = isoDate(new Date());
   const isBudget = id => !['transfer', 'income'].includes(id) && !isExcluded(id);
   const paid = [], upcoming = [];
-  const txns = monthTxns(month).filter(t => t.amount < 0 && isBudget(t.category) && !(t.goalId && goalById(t.goalId)));
+  const txns = monthTxns(month).filter(t => t.amount < 0 && !t.excluded && isBudget(t.category) && !(t.goalId && goalById(t.goalId)));
   const todayDay = new Date().getDate();
   // 1) Categories you've given a due day (e.g. Mortgage on the 1st): expect the budgeted amount that day.
   const dueCats = budgetCategories().filter(c => c.dueDay > 0);
@@ -1551,7 +1550,7 @@ function topCategoriesCard() {
         <span class="tc-name">${label}</span>
         <span class="num tc-spent">${money(n.s, { cents: false })}</span>
         <span class="tc-bar"><i style="width:${Math.min(100, r * 100)}%;background:${col}"></i></span>
-        <span class="num tc-budget">${n.b ? money(n.b, { cents: false }) : '—'}</span>
+        <span class="num tc-budget ${n.b ? (n.s > n.b ? 'neg' : 'pos') : 'neg'}">${n.b ? money(n.b, { cents: false }) : '—'}</span>
       </div>`;
     }).join('') : '<div class="empty" style="padding:20px 0">No spending yet this month.</div>'}
   </section>`;
@@ -1561,7 +1560,7 @@ function topCategoriesCard() {
 function detectRecurring() {
   const groups = {};
   for (const t of state.transactions) {
-    if (t.amount >= 0 || t.pending || t.category === 'transfer' || t.category === 'income') continue;
+    if (t.amount >= 0 || t.pending || t.excluded || t.category === 'transfer' || t.category === 'income') continue;
     const a = acct(t.accountId); if (!a || a.hidden) continue;
     const k = merchantKey(t.desc); if (!k) continue;
     (groups[k] ||= []).push(t);
@@ -1692,9 +1691,10 @@ function filteredTxns() {
     if (ui.txnAccount !== 'all' && t.accountId !== ui.txnAccount) return false;
     if (ui.txnFilter === 'pending' && !t.pending) return false;
     if (ui.txnFilter === 'review' && t.reviewed) return false;
+    if (ui.txnFilter === 'excluded' && !t.excluded && !isExcluded(t.category)) return false;
     if (ui.txnFilter === 'uncategorized' && t.category !== 'uncategorized') return false;
     if (ui.txnFilter === 'income' && t.category !== 'income') return false;
-    if (ui.txnFilter === 'spending' && (t.amount >= 0 || ['transfer', 'income'].includes(t.category))) return false;
+    if (ui.txnFilter === 'spending' && (t.amount >= 0 || t.excluded || ['transfer', 'income'].includes(t.category))) return false;
     if (q) {
       const hay = `${t.desc} ${t.note} ${cat(t.category).name} ${acctName(a)} ${Math.abs(t.amount).toFixed(2)}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -1716,7 +1716,7 @@ function renderTransactions() {
       </select>
     </div>
     <div class="chips">
-      ${[['all', 'All'], ['review', `To review${reviewQueue().length ? ` (${reviewQueue().length})` : ''}`], ['spending', 'Spending'], ['income', 'Income'], ['pending', 'Pending'], ['uncategorized', `Needs category${uncategorized ? ` (${uncategorized})` : ''}`]].map(([k, l]) => `<button class="chip ${ui.txnFilter === k ? 'active' : ''}" data-act="txn-filter" data-f="${k}">${l}</button>`).join('')}
+      ${[['all', 'All'], ['review', `To review${reviewQueue().length ? ` (${reviewQueue().length})` : ''}`], ['spending', 'Spending'], ['income', 'Income'], ['pending', 'Pending'], ['excluded', 'Excluded'], ['uncategorized', `Needs category${uncategorized ? ` (${uncategorized})` : ''}`]].map(([k, l]) => `<button class="chip ${ui.txnFilter === k ? 'active' : ''}" data-act="txn-filter" data-f="${k}">${l}</button>`).join('')}
       <button class="chip" data-act="add-txn">+ Add</button>
     </div>`;
   if (!shown.length) return html + `<div class="empty">No transactions match.</div>`;
@@ -1736,11 +1736,11 @@ function renderTransactions() {
 }
 function txnRow(t) {
   const c = cat(t.category), a = acct(t.accountId);
-  return `<div class="txn" data-act="edit-txn" data-id="${esc(t.id)}">
+  return `<div class="txn ${t.excluded ? 'is-excluded' : ''}" data-act="edit-txn" data-id="${esc(t.id)}">
     <div class="txn-ico">${c.emoji}</div>
     <div style="min-width:0">
       <div class="txn-desc">${esc(prettyDesc(t.desc))}</div>
-      <div class="txn-meta">${t.pending ? '<span class="pill pending">Pending</span>' : ''}<span>${esc(c.name)}</span><span>·</span><span>${esc(acctName(a))}</span>${t.goalId && goalById(t.goalId) ? `<span class="pill goal-pill">🎯 ${esc(goalById(t.goalId).name)}</span>` : ''}${t.note ? `<span>· ${esc(t.note)}</span>` : ''}</div>
+      <div class="txn-meta">${t.pending ? '<span class="pill pending">Pending</span>' : ''}${t.excluded ? '<span class="pill ex-pill">Excluded</span>' : ''}<span>${esc(c.name)}</span><span>·</span><span>${esc(acctName(a))}</span>${t.goalId && goalById(t.goalId) ? `<span class="pill goal-pill">🎯 ${esc(goalById(t.goalId).name)}</span>` : ''}${t.note ? `<span>· ${esc(t.note)}</span>` : ''}</div>
     </div>
     <div class="txn-amt num ${t.amount > 0 ? 'pos' : ''}">${money(t.amount, { sign: true })}${t.reviewed ? '' : ' <span class="new-dot"></span>'}</div>
   </div>`;
@@ -1756,7 +1756,7 @@ function renderBudget() {
   const spent = Object.values(byCat).reduce((s, v) => s + v, 0);
   const left = budgeted - spent;
   const excludedCats = state.categories.filter(c => c.excluded);
-  const { excluded: exSpent } = monthSpending(m);
+  const { excluded: exSpent, excludedTxns } = monthSpending(m);
 
   const unc = byCat.uncategorized || 0;
   return `
@@ -1779,13 +1779,14 @@ function renderBudget() {
     ${unc > 0 ? `<div class="note warn">${money(unc, { cents: false })} of spending isn’t categorized yet. <button class="link-btn" data-act="show-uncat">Sort it</button></div>` : ''}
     ${categoryTreeCard(m, byCat, monthPct, isCurrent)}
     <section class="card">
-      <div class="card-head"><div class="bgroup-title">Excluded categories</div><span class="faint num">${money(Object.values(exSpent).reduce((a, b) => a + b, 0), { cents: false })}</span></div>
+      <div class="card-head"><div class="bgroup-title">Excluded</div><span class="faint num">${money(Object.values(exSpent).reduce((a, b) => a + b, 0) + (excludedTxns || 0), { cents: false })}</span></div>
       <p class="faint" style="margin:0 0 6px">Tracked, but not counted toward your budget or monthly spending.</p>
       ${excludedCats.map(c => `<div class="ex-row" data-act="edit-budget" data-id="${c.id}">
         <span class="ex-dot" style="background:hsl(${catHue(c.id)} 75% 60%)"></span>
         <span>${c.emoji} ${esc(c.name)}</span>
         <span class="num"><b>${money(exSpent[c.id] || 0, { cents: false })}</b></span>
-      </div>`).join('') || '<p class="faint">None yet.</p>'}
+      </div>`).join('') || '<p class="faint">No excluded categories yet.</p>'}
+      ${excludedTxns ? `<div class="ex-row" data-act="show-excluded"><span class="ex-dot" style="background:var(--ink-3)"></span><span>🚫 Excluded transactions</span><span class="num"><b>${money(excludedTxns, { cents: false })}</b></span></div>` : ''}
     </section>
     <div class="btn-row">
       <button class="btn" style="flex:1" data-act="add-category">+ Add category</button>
@@ -1919,7 +1920,7 @@ function categoryTreeCard(m, byCat, pace) {
   ui.collapsed ||= {};
   const row = (cls, attrs, lead, label, s, b) => `<div class="tr-row ${cls}" ${attrs}>
       <span class="tr-lead">${lead}</span><span class="tr-name">${label}</span>
-      <span class="num tr-spent">${money(s, { cents: false })}</span>${treeBar(s, b, pace)}<span class="num tr-budget">${b ? money(b, { cents: false }) : '—'}</span>
+      <span class="num tr-spent">${money(s, { cents: false })}</span>${treeBar(s, b, pace)}<span class="num tr-budget ${b ? (s > b ? 'neg' : 'pos') : (s > 0 ? 'neg' : '')}" title="${b ? (s > b ? money(s - b, { cents: false }) + ' over' : money(b - s, { cents: false }) + ' left') : ''}">${b ? money(b, { cents: false }) : '—'}</span>
     </div>`;
   let html = '';
   for (const n of nodes) {
@@ -2090,6 +2091,9 @@ function openModal(html, onOk, onOpen, onAlt) {
   const first = form.querySelector('input:not([type=checkbox]):not([type=hidden]), select, textarea');
   if (first && window.matchMedia('(pointer:fine)').matches) first.focus();
 }
+$('#modal-form').addEventListener('change', e => {
+  if (e.target.name === 'excluded' && e.target.closest('.exclude-check')) { const g = $('#goal-field', e.currentTarget); if (g) g.hidden = e.target.checked; }
+});
 $('#modal-form').addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.closest('.newcat')) { e.preventDefault(); addCatFromPicker(e.currentTarget); }
 });
@@ -2191,7 +2195,8 @@ function editTxn(id) {
     <label class="field"><span>Date</span><input class="input" name="date" type="date" value="${t.date}" required></label>` : ''}
     <div class="field"><span>Category</span>${catPicker(t.category)}</div>
     <label class="check"><input type="checkbox" name="remember" checked> Always use this category for “${esc(merchantKey(t.desc) || t.desc)}”</label>
-    ${state.goals.length && t.amount < 0 ? `<label class="field"><span>🎯 Pay from a savings goal</span>
+    <label class="check exclude-check"><input type="checkbox" name="excluded" ${t.excluded ? 'checked' : ''}> 🚫 Exclude this transaction <span class="faint">— leave it out of budgets and spending</span></label>
+    ${state.goals.length && t.amount < 0 ? `<label class="field" id="goal-field" ${t.excluded ? 'hidden' : ''}><span>🎯 Pay from a savings goal</span>
       <select class="input" name="goalId"><option value="">No — count it in my budget</option>${state.goals.map(g => `<option value="${g.id}" ${t.goalId === g.id ? 'selected' : ''}>${esc(g.emoji)} ${esc(g.name)} · ${money(goalSaved(g) + (t.goalId === g.id ? -t.amount : 0), { cents: false })} available</option>`).join('')}</select>
       <span class="faint" style="font-weight:400">Takes the cost out of the goal’s savings instead of this month’s budget.</span></label>` : ''}
     <label class="field"><span>Note</span><input class="input" name="note" value="${esc(t.note || '')}" placeholder="Optional"></label>
@@ -2204,6 +2209,7 @@ function editTxn(id) {
       const f = Object.fromEntries(new FormData(form));
       const changed = f.category !== t.category;
       t.category = f.category; t.note = f.note.trim(); t.reviewed = true;
+      if (f.excluded) { t.excluded = true; delete f.goalId; delete t.goalId; } else delete t.excluded;
       if ('goalId' in f) {
         const before = t.goalId || '';
         if (f.goalId) t.goalId = f.goalId; else delete t.goalId;
@@ -2611,6 +2617,7 @@ document.addEventListener('click', async e => {
     case 'toggle-parent': ui.collapsed ||= {}; ui.collapsed[el.dataset.name] = !ui.collapsed[el.dataset.name]; render(); break;
     case 'add-category': addCategory(); break;
     case 'add-excluded': addCategory(true); break;
+    case 'show-excluded': ui.tab = 'transactions'; ui.txnFilter = 'excluded'; render(); window.scrollTo(0, 0); break;
     case 'show-uncat': ui.tab = 'transactions'; ui.txnFilter = 'uncategorized'; render(); window.scrollTo(0, 0); break;
     case 'add-goal': editGoal(null); break;
     case 'edit-pay': editPay(); break;

@@ -377,6 +377,8 @@ details > summary::-webkit-details-marker { display: none; }
 .tr-kids .tr-row { grid-template-columns: 17px minmax(120px, 1.3fr) 72px 2fr 64px; }
 .tr-spent, .tr-budget { text-align: right; font-weight: 600; }
 .tr-budget { color: var(--ink-2); }
+.tr-budget.pos, .tc-budget.pos { color: var(--good); }
+.tr-budget.neg, .tc-budget.neg { color: var(--bad); }
 .tr-bar { height: 4px; border-radius: 4px; background: var(--surface-2); position: relative; overflow: hidden; }
 .tr-bar i { position: absolute; inset: 0 auto 0 0; border-radius: 4px; }
 @media (max-width: 560px) {
@@ -424,3 +426,8 @@ table.cmp td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var
 .due-tag { font-size: 11px; font-weight: 600; color: var(--accent); background: var(--accent-soft); padding: 1px 7px; border-radius: 999px; margin-left: 4px; }
 .chart-tag.up { transform: translate(10px, calc(-100% - 8px)); }
 .chart-tag.flip.up { transform: translate(calc(-100% - 10px), calc(-100% - 8px)); }
+
+.ex-pill { background: rgba(160,170,190,.15); color: var(--ink-2); }
+.txn.is-excluded .txn-amt { text-decoration: line-through; color: var(--ink-3); }
+.txn.is-excluded .txn-desc { color: var(--ink-2); }
+.exclude-check { background: var(--surface-2); padding: 10px 12px; border-radius: 10px; }
