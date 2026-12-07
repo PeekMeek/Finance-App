@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.18.0';
+const APP_VERSION = '1.18.1';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -839,6 +839,14 @@ function sharedDoc() {
   if (doc.settings.widget) { doc.settings.widget = { ...doc.settings.widget }; for (const k of DEVICE_ONLY_WIDGET) delete doc.settings.widget[k]; }
   return JSON.parse(JSON.stringify(doc));
 }
+function defaultSharedDoc() {
+  const f = freshState(), doc = {};
+  for (const k of SHARED_KEYS) doc[k] = f[k];
+  doc.settings = {};
+  for (const k of SHARED_SETTINGS) doc.settings[k] = f.settings[k];
+  if (doc.settings.widget) for (const k of DEVICE_ONLY_WIDGET) delete doc.settings.widget[k];
+  return JSON.parse(JSON.stringify(doc));
+}
 function applySharedDoc(doc) {
   const base = freshState();
   for (const k of SHARED_KEYS) state[k] = doc[k] ?? base[k];
@@ -878,8 +886,10 @@ async function cloudSync({ join = false, manual = false } = {}) {
       else if (res.status === 404) { if (join) throw new Error('No household found for that code — check it and try again'); }
       else throw new Error((await res.json().catch(() => ({}))).error || `Worker returned ${res.status}`);
 
+      // A joining device compares against Tally's starting setup, so a default category (or setting) the
+      // household removed or changed isn't mistaken for something this device just added.
       const baseStr = join ? null : await idb.get('cloud-base:' + space);
-      const base = baseStr ? JSON.parse(baseStr) : undefined;
+      const base = baseStr ? JSON.parse(baseStr) : (join || !remote ? defaultSharedDoc() : undefined);
       const local = sharedDoc();
       const merged = remote ? merge3(base, local, remote, join ? 'remote' : 'local') : local;
       dedupeAccounts(merged);
