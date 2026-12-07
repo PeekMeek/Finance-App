@@ -111,3 +111,25 @@ Add your home under Overview → Accounts → **🏠 Add your home's value** (or
 3. Update the worker code with the new `proxy/simplefin-proxy.js` (one more route) → **Deploy**.
 
 Tally then checks the value once a month: about one lookup a month, and the worker caches results for a week. Your address goes only to RentCast, through your worker. You can always type a value yourself instead.
+
+## Notifications (iPhone)
+Sends a **month-end goal check-in** (evening of the last day of the month) and **budget warnings** (when a category reaches 90%, or your chosen level, and again when it goes over). Each alert goes out once per category per month. Every phone that turns notifications on gets the same alerts.
+
+**Setup**
+1. **Worker code:** paste the new `proxy/simplefin-proxy.js` into Cloudflare and **Deploy**. It uses the `TALLY_KV` storage and `WIDGET_KEY` you already have.
+2. **Hourly schedule:** Cloudflare → financeapp → **Settings → Trigger events** (or *Triggers*) → **Add → Cron Trigger** → enter `0 * * * *` → Add/Save. This is what lets the worker check while Tally is closed.
+3. **Each iPhone:** open Tally **from its Home Screen icon** (iOS 16.4+) → ⚙ → **🔔 Notifications** → **Turn on for this device** → tap **Allow** → **Send a test**.
+
+**How budget warnings work:** every 3 hours between 7 am and 10 pm, the worker asks SimpleFIN for this month's transactions. It sorts them into categories with the same rules and corrections you've made in Tally, including excluded and goal-paid transactions, and compares the totals to your budgets. To do this the worker keeps your SimpleFIN link and can read your transactions; turn off budget warnings to remove it. It uses about 6 of SimpleFIN's ~24 daily requests.
+
+## Windows tray app
+Puts Tally next to the clock. **Left-click** pops up a compact Tally above the taskbar (spending left and per-day amount, transactions to review, net worth, upcoming bills, goals); click anywhere else and it hides. **Right-click** for Open full Tally · Refresh · Start with Windows · Quit. **Hover** shows "$X left of $Y" if you give it your worker URL and widget key.
+
+**Install** (no admin needed):
+1. Unzip, open the `tray` folder, double-click **Install-TallyTray.cmd**. If Windows SmartScreen warns, choose *More info → Run anyway*.
+2. Press Enter to accept the Tally address, then optionally paste your worker URL and widget key for the hover summary, and choose whether it starts with Windows.
+3. Windows 11 tucks new tray icons under the **^** arrow. Drag the Tally icon onto the taskbar, or turn it on in Settings → Personalization → Taskbar → Other system tray icons (it's listed as *Windows PowerShell*).
+4. **First click:** the flyout uses its own private Edge profile, so it starts empty. Tap ⚙ → Sync between devices → **Join household** with your code. From then on it stays in sync like your other devices.
+
+You can also open the compact view in any browser at `…/Finance-App/?mini=1`.
+**Uninstall:** double-click `tray\Uninstall-TallyTray.cmd`.

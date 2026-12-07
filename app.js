@@ -8,7 +8,9 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.15.1';
+const APP_VERSION = '1.17.0';
+// ?mini=1 → compact view for the Windows tray flyout
+const MINI = new URLSearchParams(location.search).has('mini');
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -125,6 +127,8 @@ function freshState() {
       privacy: false,
       includeRetirement: false, // retirement stays out of net worth unless switched on
       includeHome: false,       // so does your home (value minus any mortgage loan)
+      push: { enabled: false, goalCheckin: true, budgetAlerts: true, threshold: 90 }, // shared by every device
+      pushDevice: { endpoint: null },                                                 // this device only
       pay: null,                 // { amount, freq } — take-home pay per paycheck
       widget: { enabled: false, url: '', key: '', selected: [], showSynced: true, lastPush: null, lastError: null },
       cloud: { url: '', code: '', rev: 0, last: null, error: null }, // household sync — stays on this device
@@ -140,6 +144,8 @@ function loadState() {
     const st = { ...base, ...s, settings: { ...base.settings, ...(s.settings || {}) } };
     st.settings.widget = { ...base.settings.widget, ...(st.settings.widget || {}) };
     st.settings.cloud = { ...base.settings.cloud, ...(st.settings.cloud || {}) };
+    st.settings.push = { ...base.settings.push, ...(st.settings.push || {}) };
+    st.settings.pushDevice = { ...base.settings.pushDevice, ...(st.settings.pushDevice || {}) };
     // One-time updates: check what was actually saved (the defaults above already say "done").
     st.reviewMigrated = !!s.reviewMigrated; st.categoriesV2 = !!s.categoriesV2; st.dueDaysV1 = !!s.dueDaysV1;
     if (!st.reviewMigrated) {
@@ -180,6 +186,7 @@ function save() {
   catch (e) { toast('Could not save — device storage is full'); console.error(e); }
   queueWidgetPush();
   if (typeof queueCloudSync === 'function') queueCloudSync();
+  if (typeof queuePushConfig === 'function') queuePushConfig();
 }
 
 /* ---------- Home-screen widget (Scriptable) ---------- */
@@ -709,7 +716,7 @@ function openCSVImport(file) {
    Data is encrypted here with the household code before it leaves the device.
    ========================================================================= */
 const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'categoriesV2', 'reviewMigrated'];
-const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget'];
+const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget', 'push'];
 const DEVICE_ONLY_WIDGET = ['lastPush', 'lastError'];
 const B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -1292,9 +1299,35 @@ function render() {
   const view = $('#view');
   const demoBanner = state.demo ? `<div class="note warn">You’re looking at sample data. <button class="link-btn" data-act="open-settings">Connect your accounts</button> to replace it.</div>` : '';
   if (ui.settingsOpen) view.innerHTML = renderSettings();
+  else if (MINI) { view.innerHTML = demoBanner + renderMini(); $('#page-title').textContent = 'Tally'; }
   else view.innerHTML = demoBanner + ({ overview: renderOverview, transactions: renderTransactions, budget: renderBudget, goals: renderGoals }[ui.tab])();
   renderSyncStatus();
 }
+/* ---------- Mini (tray flyout) view ---------- */
+function renderMini() {
+  if (!state.accounts.length) return emptyAccounts();
+  const goals = state.goals.map(g => {
+    const saved = goalSaved(g), pct = g.target ? Math.max(0, Math.min(1, saved / g.target)) : 0;
+    return `<div class="mg-row" data-act="goto" data-tab="goals">
+      <span>${esc(g.emoji || '🎯')} ${esc(g.name)}</span>
+      <span class="num faint">${money(saved, { cents: false })} / ${money(g.target, { cents: false })}</span>
+      <span class="tr-bar mg-bar"><i style="width:${pct * 100}%;background:var(--accent)"></i></span>
+    </div>`;
+  }).join('');
+  return `<div class="mini-stack">
+    ${spendingCard()}
+    ${reviewCard()}
+    ${netWorthCard()}
+    ${recurringCard()}
+    ${state.goals.length ? `<section class="card ov-card"><div class="ov-head"><h2>Goals</h2><button class="card-link" data-act="goto" data-tab="goals">Open ›</button></div>${goals}</section>` : ''}
+  </div>`;
+}
+// From the flyout, links to other sections open the full app in its own window.
+function openFull(tab = 'overview') {
+  const url = location.pathname + (tab ? '#' + tab : '');
+  window.open(url, 'tally-full', 'width=1280,height=900');
+}
+
 function renderSyncStatus() {
   const el = $('#sync-status'), btn = $('#btn-sync');
   btn.classList.toggle('spinning', ui.syncing);
@@ -2069,6 +2102,8 @@ function renderSettings() {
 
     ${widgetSettingsCard()}
 
+    ${notificationsCard()}
+
     <section class="card">
       <div class="card-head"><h2>🧭 Import from Copilot</h2></div>
       <p class="faint">Brings in your Copilot categories and older history, then shows month by month whether Copilot and Tally agree.</p>
@@ -2321,6 +2356,108 @@ function editAccount(id) {
     });
 }
 function confirmInline(msg) { return window.confirm(msg); }
+
+/* ---------- Push notifications ---------- */
+function pushReady() { const w = state?.settings?.widget; return !!(workerUrl() && w?.key && !state.demo); }
+async function pushApi(method, path, body) {
+  const res = await fetch(workerUrl() + path, { method, headers: { 'Content-Type': 'application/json', 'X-Tally-Key': state.settings.widget.key }, body: body ? JSON.stringify(body) : undefined });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(d.error || (res.status === 404 || res.status === 400 ? 'Your worker needs the new code for notifications' : `Worker returned ${res.status}`));
+  return d;
+}
+// What the worker needs to check budgets the same way Tally does — budgets, your category rules and
+// this month's corrections. Includes your SimpleFIN link so it can look for new charges while Tally is closed.
+function pushConfig() {
+  const month = monthKey(new Date()), p = state.settings.push;
+  const known = {};
+  for (const t of state.transactions) {
+    if (t.source !== 'simplefin' || !t.date.startsWith(month)) continue;
+    known[t.id] = { c: t.category, ...(t.excluded || isExcluded(t.category) ? { x: 1 } : {}), ...(t.goalId && goalById(t.goalId) ? { g: 1 } : {}) };
+  }
+  return {
+    enabled: !!p.enabled, goalCheckin: !!p.goalCheckin, budgetAlerts: !!p.budgetAlerts, threshold: p.threshold || 90,
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York', month,
+    appUrl: location.href.split('#')[0].split('?')[0],
+    sfAccess: p.budgetAlerts ? state.settings.sfAccess : null,
+    spendAccounts: state.accounts.filter(a => a.source === 'simplefin' && !a.hidden && SPENDING_TYPES.has(a.type)).map(a => a.extId),
+    budgets: budgetCategories().map(c => ({ id: c.id, name: c.name, emoji: c.emoji, budget: budgetFor(c.id, month) })).filter(c => c.budget > 0),
+    excludedCats: state.categories.filter(c => c.excluded).map(c => c.id),
+    rules: state.rules, keywordRules: KEYWORD_RULES.map(([re, id]) => [re.source, re.flags, id]), known,
+    goals: state.goals.filter(g => g.monthly > 0 && g.target - goalSaved(g) > 0).map(g => ({ emoji: g.emoji, name: g.name, monthly: g.monthly })),
+  };
+}
+let pushTimer = null, lastPushCfg = '';
+function queuePushConfig() {
+  if (!state?.settings?.push?.enabled || !pushReady()) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(uploadPushConfig, 5000);
+}
+async function uploadPushConfig(force = false) {
+  const cfg = JSON.stringify(pushConfig());
+  if (!force && cfg === lastPushCfg) return;
+  try { await pushApi('PUT', '/push/config', JSON.parse(cfg)); lastPushCfg = cfg; } catch (e) { console.warn('push config', e); }
+}
+function deviceLabel() { const u = navigator.userAgent; return /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) ? 'iPad' : /Android/.test(u) ? 'Android phone' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows PC' : 'Device'; }
+const isStandalone = () => window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
+async function enablePushHere() {
+  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    return toast(ios && !isStandalone() ? 'On iPhone, open Tally from its Home Screen icon, then turn notifications on there' : 'This browser can’t receive notifications');
+  }
+  if (!pushReady()) return toast('Set up the widget key and worker first (Widget section) — notifications use the same ones');
+  const perm = await Notification.requestPermission(); // must be the first await, straight from the tap
+  if (perm !== 'granted') return toast('Notifications weren’t allowed — turn them on in iPhone Settings → Notifications → Tally');
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const { publicKey } = await pushApi('GET', '/push/key');
+    const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((publicKey.length + 3) % 4)), c => c.charCodeAt(0));
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) await sub.unsubscribe().catch(() => {});
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    await pushApi('POST', '/push/subscribe', { subscription: sub.toJSON(), label: deviceLabel() });
+    state.settings.pushDevice = { endpoint: sub.endpoint };
+    state.settings.push.enabled = true;
+    save(); await uploadPushConfig(true);
+    toast('Notifications are on for this device'); ui.pushStatus = null; render();
+  } catch (e) { toast(e.message); }
+}
+async function disablePushHere() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) { await pushApi('POST', '/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe(); }
+  } catch {}
+  state.settings.pushDevice = { endpoint: null }; persist(); ui.pushStatus = null; render(); toast('Notifications off for this device');
+}
+async function loadPushStatus() {
+  if (ui.pushStatus || !pushReady()) return;
+  ui.pushStatus = 'loading';
+  try { ui.pushStatus = await pushApi('GET', '/push/status'); } catch (e) { ui.pushStatus = { error: e.message }; }
+  if (ui.settingsOpen) safeRender();
+}
+function notificationsCard() {
+  const p = state.settings.push, on = !!state.settings.pushDevice?.endpoint;
+  const st = ui.pushStatus && ui.pushStatus !== 'loading' ? ui.pushStatus : null;
+  if (ui.settingsOpen && !ui.pushStatus && pushReady()) setTimeout(loadPushStatus, 0);
+  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  return `<section class="card">
+    <div class="card-head"><h2>🔔 Notifications</h2><span class="pill">${on ? 'On for this device' : 'Off here'}</span></div>
+    <p class="faint">Alerts on your phone even when Tally is closed, sent by your Cloudflare Worker. Every phone that turns them on gets the same alerts.</p>
+    ${!pushReady() ? '<div class="note warn">Set up the worker URL and widget key first (Home-screen widget section) — notifications use the same ones.</div>' : ''}
+    ${ios && !isStandalone() ? '<div class="note warn">On iPhone, notifications only work when Tally is opened from its Home Screen icon (Share → Add to Home Screen), not from a Safari tab.</div>' : ''}
+    ${st?.error ? `<div class="note warn">${esc(st.error)}</div>` : ''}
+    <label class="check"><input type="checkbox" id="pn-goal" ${p.goalCheckin ? 'checked' : ''}><span>🎯 Month-end goal check-in <span class="faint">— evening of the last day of the month</span></span></label>
+    <label class="check"><input type="checkbox" id="pn-budget" ${p.budgetAlerts ? 'checked' : ''}><span>📊 Budget warnings when a category reaches
+      <select class="input" id="pn-threshold" style="width:auto;padding:2px 6px;display:inline-block;margin:0 2px">${[75, 80, 90].map(v => `<option value="${v}" ${p.threshold === v ? 'selected' : ''}>${v}%</option>`).join('')}</select> and when it goes over</span></label>
+    ${p.budgetAlerts ? '<p class="faint" style="margin:-4px 0 10px 26px">Your worker checks every 3 hours between 7 am and 10 pm. To do that it keeps your SimpleFIN link, so it can read your transactions.</p>' : ''}
+    <div class="btn-row">
+      ${on ? '<button class="btn" data-act="pn-off">Turn off for this device</button>' : '<button class="btn primary" data-act="pn-on">Turn on for this device</button>'}
+      <button class="btn" data-act="pn-save">Save</button>
+      ${on ? '<button class="btn" data-act="pn-test">Send a test</button>' : ''}
+    </div>
+    ${st && !st.error ? `<p class="faint" style="margin-top:10px">Devices getting alerts: ${st.devices?.length ? st.devices.map(esc).join(', ') : 'none yet'}${st.cron ? ` · last check ${timeAgo(st.cron.at)}${st.cron.checked?.length ? ' (' + esc(st.cron.checked.join(', ')) + ')' : ''}` : ' · the hourly check hasn’t run yet (add the Cron Trigger)'}</p>` : ''}
+  </section>`;
+}
 
 /* ---------- Home value ---------- */
 function workerUrl() { return state.settings.cloud?.url || state.settings.widget?.url || normalizeWorkerUrl(state.settings.proxy) || ''; }
@@ -2647,8 +2784,16 @@ document.addEventListener('click', async e => {
       state = freshState(); save(); ui.settingsOpen = true; render(); break;
     case 'open-settings': ui.settingsOpen = true; render(); window.scrollTo(0, 0); break;
     case 'close-settings': ui.settingsOpen = false; render(); break;
-    case 'goto': ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); break;
+    case 'goto': if (MINI) { openFull(el.dataset.tab); break; } ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); break;
     case 'sync': syncNow(); break;
+    case 'pn-on': enablePushHere(); break;
+    case 'pn-off': disablePushHere(); break;
+    case 'pn-save': {
+      const p = state.settings.push;
+      p.goalCheckin = $('#pn-goal').checked; p.budgetAlerts = $('#pn-budget').checked; p.threshold = +$('#pn-threshold').value;
+      save(); if (p.enabled && pushReady()) uploadPushConfig(true).then(() => toast('Notification settings saved')); else toast('Saved'); render(); break;
+    }
+    case 'pn-test': pushApi('POST', '/push/test').then(r => toast(r.sent ? `Sent to ${r.sent} device${r.sent === 1 ? '' : 's'}` : 'No devices received it — try turning notifications off and on')).catch(e => toast(e.message)); break;
     case 'toggle-home':
       state.settings.includeHome = !state.settings.includeHome; save(); render();
       toast(state.settings.includeHome ? 'Home included in net worth' : 'Home left out of net worth'); break;
@@ -2722,8 +2867,8 @@ document.addEventListener('click', async e => {
       const q = reviewQueue().slice(ui.reviewPage * REVIEW_PAGE, ui.reviewPage * REVIEW_PAGE + REVIEW_PAGE);
       q.forEach(t => t.reviewed = true); save(); render(); toast(`Marked ${q.length} as reviewed`); break;
     }
-    case 'review-all-list': ui.tab = 'transactions'; ui.txnFilter = 'review'; render(); window.scrollTo(0, 0); break;
-    case 'scroll-accounts': $('#accounts-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); break;
+    case 'review-all-list': if (MINI) { openFull('transactions'); break; } ui.tab = 'transactions'; ui.txnFilter = 'review'; render(); window.scrollTo(0, 0); break;
+    case 'scroll-accounts': if (MINI) { openFull('overview'); break; } $('#accounts-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); break;
     case 'recurring-list': openRecurringList(); break;
     case 'edit-goal': editGoal(id); break;
     case 'contribute': contribute(id); break;
@@ -2802,6 +2947,15 @@ function toast(msg) {
 /* =========================================================================
    Boot
    ========================================================================= */
+if (MINI) {
+  document.body.classList.add('mini');
+  document.title = 'Tally';
+  const b = document.createElement('button');
+  b.className = 'icon-btn'; b.title = 'Open full Tally'; b.setAttribute('aria-label', 'Open full Tally');
+  b.innerHTML = '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8 8M10 6H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg>';
+  b.onclick = () => openFull('overview');
+  $('.top-actions').prepend(b);
+} else if (TITLES[location.hash.slice(1)]) ui.tab = location.hash.slice(1);
 if (state) { takeSnapshot(); save(); }
 render();
 (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); maybeRefreshHomes(); setTimeout(maybeCheckin, 600); });
