@@ -494,3 +494,6 @@ body.mini .mini-stack .card, body.mini .ov-card { background: var(--surface); bo
 .mini-links .link-btn:hover { color: var(--ink); }
 .mini-links .quiet { color: var(--ink-3); }
 body.mini .toast { bottom: 120px; }
+
+.recur-box { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--surface-2); padding: 8px 12px; border-radius: 10px; margin-bottom: 10px; }
+.recur-box select { width: auto; padding: 6px 8px; font-size: 13px; }

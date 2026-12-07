@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.18.1';
+const APP_VERSION = '1.19.0';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -114,6 +114,7 @@ function freshState() {
     categoriesV2: true,
     dueDaysV1: true,
     recurringIgnored: {},
+    recurringManual: {},      // { merchantKey: { freq } } — bills you marked as recurring yourself
     accounts: [],
     transactions: [],
     categories: DEFAULT_CATEGORIES.map(c => ({ ...c })),
@@ -157,7 +158,8 @@ function loadState() {
       for (const t of st.transactions) if (t.reviewed == null) t.reviewed = t.date < cutoff;
       st.reviewMigrated = true;
     }
-    if (!st.categoriesV2) migrateToCopilotCategories(st);
+    // Switch by what's actually there (a synced 'done' marker can't be trusted): any old-layout category left → switch.
+    if (needsCopilotLayout(st)) migrateToCopilotCategories(st);
     if (!st.dueDaysV1) { const mc = st.categories.find(c => c.id === 'mortgage'); if (mc && !mc.dueDay) mc.dueDay = 1; st.dueDaysV1 = true; }
     return st;
   } catch (e) {
@@ -167,20 +169,41 @@ function loadState() {
 }
 // One-time switch to the Copilot category layout and budgets. Keeps every transaction, moving
 // old categories to their closest Copilot match and merging any custom ones with the same name.
+function needsCopilotLayout(st) {
+  const old = { misc: 'Everything else', household: 'Household', 'eating-out': 'Eating out', gas: 'Gas & auto', health: 'Health', travel: 'Travel', shopping: 'Shopping' };
+  return (st.categories || []).some(c => CATEGORY_MOVES[c.id] || old[c.id] === c.name);
+}
+// Moves your categories into the Copilot layout. Every transaction keeps its money; your budget amounts
+// carry over, and categories that merge (e.g. Phone & internet into Utilities) add their budgets together.
 function migrateToCopilotCategories(st) {
-  const fresh = DEFAULT_CATEGORIES.map(c => ({ ...c }));
+  const oldById = Object.fromEntries((st.categories || []).map(c => [c.id, c]));
+  const fresh = DEFAULT_CATEGORIES.map(d => {
+    const o = oldById[d.id];
+    return { ...d, budget: o ? (o.budget || 0) : 0, ...(o?.dueDay ? { dueDay: o.dueDay } : {}), ...(o?.excluded ? { excluded: true, group: 'Excluded' } : {}) };
+  });
+  const byId = Object.fromEntries(fresh.map(c => [c.id, c]));
   const remap = { ...CATEGORY_MOVES };
-  for (const c of st.categories) {
-    if (fresh.some(f => f.id === c.id) || remap[c.id]) continue;
-    const same = fresh.find(f => f.name.toLowerCase() === c.name.toLowerCase());
-    if (same) remap[c.id] = same.id;
-    else fresh.push({ ...c, group: c.excluded ? 'Excluded' : '' }); // your own categories stay, standing alone
+  for (const c of st.categories || []) {
+    if (byId[c.id]) continue;
+    let target = remap[c.id] || fresh.find(f => f.name.toLowerCase() === c.name.toLowerCase())?.id;
+    if (target) {
+      remap[c.id] = target;
+      // A category you made yourself with the same name (e.g. your own Pets) brings its budget along.
+      if (!CATEGORY_MOVES[c.id] && byId[target].budget === (DEFAULT_CATEGORIES.find(d => d.id === target)?.budget ?? -1)) byId[target].budget = 0;
+      byId[target].budget = (byId[target].budget || 0) + (c.budget || 0);
+    } else {
+      const own = { ...c, group: c.excluded ? 'Excluded' : '' };
+      fresh.push(own); byId[own.id] = own; // your own categories stay, standing alone
+    }
   }
-  for (const t of st.transactions) if (remap[t.category]) t.category = remap[t.category];
-  for (const k in st.rules) if (remap[st.rules[k]]) st.rules[k] = remap[st.rules[k]];
-  for (const m in st.budgetOverrides) for (const id in st.budgetOverrides[m]) if (remap[id] || !fresh.some(f => f.id === id)) delete st.budgetOverrides[m][id];
+  for (const t of st.transactions || []) if (remap[t.category]) t.category = remap[t.category];
+  for (const k in st.rules || {}) if (remap[st.rules[k]]) st.rules[k] = remap[st.rules[k]];
+  for (const m in st.budgetOverrides || {}) {
+    const o = st.budgetOverrides[m];
+    for (const id of Object.keys(o)) if (remap[id]) { const to = remap[id]; o[to] = (o[to] ?? oldById[to]?.budget ?? 0) + o[id]; delete o[id]; }
+  }
   const w = st.settings?.widget;
-  if (w?.selected) w.selected = [...new Set(w.selected.map(id => remap[id] || id))].filter(id => fresh.some(f => f.id === id));
+  if (w?.selected) w.selected = [...new Set(w.selected.map(id => remap[id] || id))].filter(id => byId[id]);
   st.categories = fresh;
   st.categoriesV2 = true;
 }
@@ -718,7 +741,7 @@ function openCSVImport(file) {
    Household sync — every device keeps a full copy; changes merge through your worker.
    Data is encrypted here with the household code before it leaves the device.
    ========================================================================= */
-const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'categoriesV2', 'reviewMigrated'];
+const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'recurringManual', 'categoriesV2', 'reviewMigrated'];
 const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget', 'push'];
 const DEVICE_ONLY_WIDGET = ['lastPush', 'lastError'];
 const B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -1626,6 +1649,13 @@ function topCategoriesCard() {
 }
 
 // Find charges that repeat on a steady schedule with a steady amount.
+const RECUR_FREQ = {
+  monthly:   { label: 'Monthly',       step: 'm' },
+  biweekly:  { label: 'Every 2 weeks', step: 14 },
+  weekly:    { label: 'Weekly',        step: 7 },
+  quarterly: { label: 'Quarterly',     step: 'q' },
+  yearly:    { label: 'Yearly',        step: 'y' },
+};
 function detectRecurring() {
   const groups = {};
   for (const t of state.transactions) {
@@ -1635,9 +1665,21 @@ function detectRecurring() {
     (groups[k] ||= []).push(t);
   }
   const out = [];
-  const ignored = state.recurringIgnored || {};
+  const ignored = state.recurringIgnored || {}, manual = state.recurringManual || {};
+  // Bills you marked as recurring: trust them from the very first charge.
+  for (const [k, m] of Object.entries(manual)) {
+    const list = state.transactions.filter(t => t.amount < 0 && !t.pending && !t.excluded && merchantKey(t.desc) === k && acct(t.accountId) && !acct(t.accountId).hidden)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (!list.length) continue;
+    const f = RECUR_FREQ[m.freq] || RECUR_FREQ.monthly;
+    const last = list[list.length - 1];
+    let next;
+    if (typeof f.step === 'number') next = addDaysISO(last.date, f.step);
+    else { const d = parseISO(last.date); d.setMonth(d.getMonth() + (f.step === 'm' ? 1 : f.step === 'q' ? 3 : 12)); next = isoDate(d); }
+    out.push({ key: k, name: prettyDesc(last.desc), freq: f.label, step: f.step, amount: -last.amount, next, category: last.category, last: last.date, manual: true });
+  }
   for (const [k, list] of Object.entries(groups)) {
-    if (ignored[k]) continue;
+    if (ignored[k] || manual[k]) continue;
     list.sort((a, b) => a.date.localeCompare(b.date));
     const dates = [...new Set(list.map(t => t.date))];
     if (dates.length < 2) continue;
@@ -1697,14 +1739,14 @@ function openRecurringList() {
     <p class="faint">Spotted from charges that repeat on a steady schedule. Tap ✕ if something isn’t really recurring.</p>
     <div class="txn-list">${all.length ? all.map(r => `<div class="txn" style="cursor:default">
       <div class="txn-ico">${cat(r.category).emoji}</div>
-      <div style="min-width:0"><div class="txn-desc">${esc(r.name)}</div><div class="txn-meta">${r.freq} · next ${whenLabel(r.next).toLowerCase()}</div></div>
+      <div style="min-width:0"><div class="txn-desc">${esc(r.name)}</div><div class="txn-meta">${r.freq} · next ${whenLabel(r.next).toLowerCase()}${r.manual ? ' · <span class="pill goal-pill">marked by you</span>' : ''}</div></div>
       <div class="txn-amt num">${money(r.amount)} <button class="link-btn" value="ignore:${esc(r.key)}" formnovalidate title="Not recurring">✕</button></div>
     </div>`).join('') : '<div class="empty">None found yet.</div>'}</div>
     ${ignored.length ? `<p class="faint" style="margin-top:10px">${ignored.length} hidden · <button class="link-btn" value="unhide" formnovalidate>Show them again</button></p>` : ''}
     <div class="modal-actions"><button class="btn primary" value="cancel">Done</button></div>`,
     null, null,
     v => {
-      if (v.startsWith('ignore:')) { (state.recurringIgnored ||= {})[v.slice(7)] = true; save(); render(); setTimeout(openRecurringList, 0); }
+      if (v.startsWith('ignore:')) { const k = v.slice(7); delete (state.recurringManual ||= {})[k]; (state.recurringIgnored ||= {})[k] = true; save(); render(); setTimeout(openRecurringList, 0); }
       else if (v === 'unhide') { state.recurringIgnored = {}; save(); render(); setTimeout(openRecurringList, 0); }
     });
 }
@@ -2175,6 +2217,7 @@ function openModal(html, onOk, onOpen, onAlt) {
 }
 $('#modal-form').addEventListener('change', e => {
   if (e.target.name === 'excluded' && e.target.closest('.exclude-check')) { const g = $('#goal-field', e.currentTarget); if (g) g.hidden = e.target.checked; }
+  if (e.target.name === 'recurring') { const sel = e.currentTarget.querySelector('select[name=recurFreq]'); if (sel) sel.hidden = !e.target.checked; }
 });
 $('#modal-form').addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.closest('.newcat')) { e.preventDefault(); addCatFromPicker(e.currentTarget); }
@@ -2277,7 +2320,16 @@ function editTxn(id) {
     <label class="field"><span>Date</span><input class="input" name="date" type="date" value="${t.date}" required></label>` : ''}
     <div class="field"><span>Category</span>${catPicker(t.category)}</div>
     <label class="check"><input type="checkbox" name="remember" checked> Always use this category for “${esc(merchantKey(t.desc) || t.desc)}”</label>
-    <label class="check exclude-check"><input type="checkbox" name="excluded" ${t.excluded ? 'checked' : ''}> 🚫 Exclude this transaction <span class="faint">— leave it out of budgets and spending</span></label>
+    ${t.amount < 0 ? (() => {
+      const key = merchantKey(t.desc), r = detectRecurring().find(x => x.key === key), m = (state.recurringManual || {})[key];
+      const freq = m?.freq || Object.keys(RECUR_FREQ).find(k => RECUR_FREQ[k].label === r?.freq) || 'monthly';
+      return `<div class="recur-box">
+        <label class="check" style="margin:0"><input type="checkbox" name="recurring" ${r ? 'checked' : ''}><span>🔁 Recurring bill ${r && !r.manual ? '<span class="faint">— spotted automatically</span>' : '<span class="faint">— shows in Next two weeks and the budget pace</span>'}</span></label>
+        <select class="input" name="recurFreq" ${r ? '' : 'hidden'}>${Object.entries(RECUR_FREQ).map(([k, v]) => `<option value="${k}" ${k === freq ? 'selected' : ''}>${v.label}</option>`).join('')}</select>
+        <input type="hidden" name="recurWas" value="${r ? (r.manual ? 'manual' : 'auto') : ''}">
+      </div>`;
+    })() : ''}
+    <label class="check exclude-check"><input type="checkbox" name="excluded" ${t.excluded ? 'checked' : ''}><span>🚫 Exclude this transaction <span class="faint">— leave it out of budgets and spending</span></span></label>
     ${state.goals.length && t.amount < 0 ? `<label class="field" id="goal-field" ${t.excluded ? 'hidden' : ''}><span>🎯 Pay from a savings goal</span>
       <select class="input" name="goalId"><option value="">No — count it in my budget</option>${state.goals.map(g => `<option value="${g.id}" ${t.goalId === g.id ? 'selected' : ''}>${esc(g.emoji)} ${esc(g.name)} · ${money(goalSaved(g) + (t.goalId === g.id ? -t.amount : 0), { cents: false })} available</option>`).join('')}</select>
       <span class="faint" style="font-weight:400">Takes the cost out of the goal’s savings instead of this month’s budget.</span></label>` : ''}
@@ -2292,6 +2344,14 @@ function editTxn(id) {
       const changed = f.category !== t.category;
       t.category = f.category; t.note = f.note.trim(); t.reviewed = true;
       if (f.excluded) { t.excluded = true; delete f.goalId; delete t.goalId; } else delete t.excluded;
+      if ('recurWas' in f) {
+        const key = merchantKey(t.desc);
+        state.recurringManual ||= {}; state.recurringIgnored ||= {};
+        if (f.recurring) {
+          const autoFreq = f.recurWas === 'auto' && f.recurFreq === (Object.keys(RECUR_FREQ).find(k => RECUR_FREQ[k].label === detectRecurring().find(x => x.key === key)?.freq));
+          if (f.recurWas !== 'auto' || !autoFreq) { state.recurringManual[key] = { freq: f.recurFreq }; delete state.recurringIgnored[key]; }
+        } else if (f.recurWas) { delete state.recurringManual[key]; state.recurringIgnored[key] = true; }
+      }
       if ('goalId' in f) {
         const before = t.goalId || '';
         if (f.goalId) t.goalId = f.goalId; else delete t.goalId;
