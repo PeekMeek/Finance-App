@@ -8,9 +8,12 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.17.0';
+const APP_VERSION = '1.18.0';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
+// Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
+const HOST = !!(window.chrome && window.chrome.webview);
+const hostSend = msg => { try { window.chrome.webview.postMessage(msg); } catch {} };
 
 const ACCOUNT_TYPES = {
   checking:   { label: 'Checking',    group: 'cash',   asset: true },
@@ -1324,11 +1327,24 @@ function renderMini() {
 }
 // From the flyout, links to other sections open the full app in its own window.
 function openFull(tab = 'overview') {
+  if (HOST) { hostSend('full:' + (tab || 'overview')); return; }
   const url = location.pathname + (tab ? '#' + tab : '');
   window.open(url, 'tally-full', 'width=1280,height=900');
 }
 
+function renderMiniStatus() {
+  const el = $('#mini-status'); if (!el) return;
+  $('#mini-sync')?.classList.toggle('spinning', !!(ui.syncing || ui.cloudSyncing));
+  if (!state) { el.innerHTML = '<i class="dot off"></i>Not set up yet'; return; }
+  const c = state.settings.cloud || {};
+  const last = Math.max(c.last || 0, state.settings.lastSync || 0);
+  const err = c.error || state.settings.lastSyncError;
+  const review = state.accounts.length ? reviewQueue().length : 0;
+  el.innerHTML = ui.syncing || ui.cloudSyncing ? '<i class="dot busy"></i>Syncing…'
+    : `<i class="dot ${err ? 'warn' : last ? '' : 'off'}"></i>${err ? 'Sync problem' : last ? 'Synced ' + timeAgo(last) : 'Not synced yet'}${review ? ` · ${review} to review` : ''}`;
+}
 function renderSyncStatus() {
+  renderMiniStatus();
   const el = $('#sync-status'), btn = $('#btn-sync');
   btn.classList.toggle('spinning', ui.syncing);
   if (state && ui.cloudSyncing) { el.textContent = 'Syncing…'; return; }
@@ -2949,12 +2965,46 @@ function toast(msg) {
    ========================================================================= */
 if (MINI) {
   document.body.classList.add('mini');
+  if (HOST) document.body.classList.add('in-host');
   document.title = 'Tally';
-  const b = document.createElement('button');
-  b.className = 'icon-btn'; b.title = 'Open full Tally'; b.setAttribute('aria-label', 'Open full Tally');
-  b.innerHTML = '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8 8M10 6H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg>';
-  b.onclick = () => openFull('overview');
-  $('.top-actions').prepend(b);
+  const head = document.createElement('header');
+  head.className = 'mini-head';
+  head.innerHTML = `
+    <span class="brand-mark mini-logo" aria-hidden="true"></span>
+    <div class="mini-titles"><div class="mini-title">Tally</div><div class="mini-status" id="mini-status"></div></div>
+    <div class="mini-btns">
+      <button class="icon-btn" id="mini-sync" title="Sync now" aria-label="Sync now"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.7M20 4v4.7h-4.7M20 12a8 8 0 0 1-13.7 5.6L4 15.3M4 20v-4.7h4.7"/></svg></button>
+      <button class="icon-btn" id="mini-privacy" title="Hide amounts" aria-label="Hide amounts"><svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button class="icon-btn" id="mini-settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg></button>
+      ${HOST ? '<button class="icon-btn" id="mini-hide" title="Hide" aria-label="Hide"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>' : ''}
+    </div>`;
+  document.body.insertBefore(head, $('main'));
+  const foot = document.createElement('footer');
+  foot.className = 'mini-foot';
+  foot.innerHTML = `
+    <div class="mini-actions">
+      <button class="mini-act primary" id="mini-add"><span>＋</span> Transaction</button>
+      <button class="mini-act" id="mini-budget"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg> Budget</button>
+      <button class="mini-act" id="mini-goals"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg> Goals</button>
+    </div>
+    <div class="mini-links">
+      <button class="link-btn" id="mini-full"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8 8M10 6H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg> Open full Tally</button>
+      ${HOST ? '<button class="link-btn quiet" id="mini-quit">Quit</button>' : ''}
+    </div>`;
+  document.body.insertBefore(foot, $('main').nextSibling);
+  const on = (id, fn) => $('#' + id)?.addEventListener('click', fn);
+  on('mini-sync', () => { if (state) { cloudReady() && cloudSync({ manual: true }); syncNow(); } });
+  on('mini-privacy', () => $('#btn-privacy').click());
+  on('mini-settings', () => { if (!state) state = freshState(), persist(); ui.settingsOpen = !ui.settingsOpen; render(); $('main').scrollTop = 0; });
+  on('mini-hide', () => hostSend('hide'));
+  on('mini-quit', () => hostSend('quit'));
+  on('mini-add', () => state && addTxn());
+  on('mini-budget', () => openFull('budget'));
+  on('mini-goals', () => openFull('goals'));
+  on('mini-full', () => openFull('overview'));
+  // The tray window calls this each time it pops up.
+  window.tallyShown = () => { if (!state) return; (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); safeRender(); }); };
+  setInterval(renderMiniStatus, 30000);
 } else if (TITLES[location.hash.slice(1)]) ui.tab = location.hash.slice(1);
 if (state) { takeSnapshot(); save(); }
 render();

@@ -462,3 +462,35 @@ body.mini .rc-total { display: none; }
 body.mini .toast { bottom: 14px; }
 body.mini ::-webkit-scrollbar { width: 6px; } body.mini ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
 .mini-stack > * { order: 0 !important; }
+
+/* ---------- Mini flyout: Portfolio-Updater-style chrome ---------- */
+body.mini { height: 100vh; display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; background: var(--bg); }
+body.mini .topbar { display: none; }
+body.mini main { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 4px 12px 10px; }
+.mini-head { display: flex; align-items: center; gap: 12px; padding: 16px 12px 12px 18px; }
+.mini-logo { width: 28px !important; height: 28px !important; flex: 0 0 auto; }
+.mini-titles { flex: 1; min-width: 0; }
+.mini-title { font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+.mini-status { font-size: 12px; color: var(--ink-3); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini-status .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--good); flex: 0 0 auto; }
+.mini-status .dot.warn { background: var(--warn); } .mini-status .dot.off { background: var(--ink-3); }
+.mini-status .dot.busy { background: var(--accent); animation: pulse 1s infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+.mini-btns { display: flex; gap: 0; }
+.mini-btns .icon-btn { padding: 7px; color: var(--ink-3); }
+.mini-btns .icon-btn svg { width: 18px; height: 18px; }
+.mini-btns .icon-btn.spinning svg { animation: spin 1s linear infinite; }
+body.mini .mini-stack .card, body.mini .ov-card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; }
+.mini-foot { padding: 10px 12px 12px; border-top: 1px solid var(--line); background: var(--bg); }
+.mini-actions { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 8px; }
+.mini-act { display: flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); border-radius: 12px; padding: 11px 8px; font-weight: 650; font-size: 13.5px; cursor: pointer; }
+.mini-act svg { width: 16px; height: 16px; }
+.mini-act:hover { border-color: var(--accent); }
+.mini-act.primary { background: var(--accent-soft); border-color: #2a4a8a; color: #cfe0ff; }
+.mini-act.primary span { color: var(--accent); font-size: 16px; }
+.mini-links { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding: 0 4px; }
+.mini-links .link-btn { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); font-weight: 600; font-size: 13.5px; padding: 2px 0; }
+.mini-links .link-btn svg { width: 15px; height: 15px; }
+.mini-links .link-btn:hover { color: var(--ink); }
+.mini-links .quiet { color: var(--ink-3); }
+body.mini .toast { bottom: 120px; }

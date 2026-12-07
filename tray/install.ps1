@@ -11,6 +11,36 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item (Join-Path $src 'TallyTray.ps1'), (Join-Path $src 'tally.ico') -Destination $dest -Force
 Get-ChildItem $dest -File | Unblock-File
 
+# WebView2 connector files for the borderless window (the WebView2 engine itself ships with Windows 11)
+$wv2 = Join-Path $dest 'wv2'
+if (-not (Test-Path (Join-Path $wv2 'Microsoft.Web.WebView2.WinForms.dll'))) {
+  Write-Host "  Downloading Microsoft WebView2 files for the borderless window..."
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $tmp = Join-Path $env:TEMP ('tally-wv2-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $zip = Join-Path $tmp 'webview2.zip'
+    Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile $zip -UseBasicParsing
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'pkg') -Force
+    New-Item -ItemType Directory -Force -Path $wv2 | Out-Null
+    $pkg = Join-Path $tmp 'pkg'
+    foreach ($name in 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll') {
+      $f = Get-ChildItem -Path (Join-Path $pkg 'lib') -Recurse -Filter $name | Where-Object { $_.FullName -match '\\net4' } | Sort-Object FullName | Select-Object -First 1
+      if (-not $f) { throw "$name not found in the package" }
+      Copy-Item $f.FullName $wv2 -Force
+    }
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'win-arm64' } elseif ([Environment]::Is64BitProcess) { 'win-x64' } else { 'win-x86' }
+    Copy-Item (Join-Path $pkg "runtimes\$arch\native\WebView2Loader.dll") $wv2 -Force
+    Get-ChildItem $wv2 -File | Unblock-File
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "  Done."
+  } catch {
+    Write-Host "  Couldn't get the WebView2 files ($($_.Exception.Message))." -ForegroundColor Yellow
+    Write-Host "  Tally will use a regular Edge window instead. Run this installer again later to retry."
+    Remove-Item $wv2 -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 $cfgPath = Join-Path $dest 'tally-tray.json'
 $cfg = if (Test-Path $cfgPath) { Get-Content $cfgPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{ appUrl = 'https://peekmeek.github.io/Finance-App/'; workerUrl = ''; widgetKey = '' } }
 $a = Read-Host "  Tally address [$($cfg.appUrl)]"; if ($a) { $cfg.appUrl = $a.Trim() }

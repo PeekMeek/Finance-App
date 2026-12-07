@@ -123,13 +123,13 @@ Sends a **month-end goal check-in** (evening of the last day of the month) and *
 **How budget warnings work:** every 3 hours between 7 am and 10 pm, the worker asks SimpleFIN for this month's transactions. It sorts them into categories with the same rules and corrections you've made in Tally, including excluded and goal-paid transactions, and compares the totals to your budgets. To do this the worker keeps your SimpleFIN link and can read your transactions; turn off budget warnings to remove it. It uses about 6 of SimpleFIN's ~24 daily requests.
 
 ## Windows tray app
-Puts Tally next to the clock. **Left-click** pops up a compact Tally above the taskbar (spending left and per-day amount, transactions to review, net worth, upcoming bills, goals); click anywhere else and it hides. **Right-click** for Open full Tally · Refresh · Start with Windows · Quit. **Hover** shows "$X left of $Y" if you give it your worker URL and widget key.
+Puts Tally next to the clock in a borderless, rounded flyout (WebView2; the installer downloads Microsoft's small WebView2 connector files, and falls back to an Edge window if it can't). **Left-click** pops up a compact Tally above the taskbar (spending left and per-day amount, transactions to review, net worth, upcoming bills, goals); click anywhere else and it hides. **Right-click** for Open full Tally · Refresh · Start with Windows · Quit. **Hover** shows "$X left of $Y" if you give it your worker URL and widget key.
 
 **Install** (no admin needed):
 1. Unzip, open the `tray` folder, double-click **Install-TallyTray.cmd**. If Windows SmartScreen warns, choose *More info → Run anyway*.
 2. Press Enter to accept the Tally address, then optionally paste your worker URL and widget key for the hover summary, and choose whether it starts with Windows.
 3. Windows 11 tucks new tray icons under the **^** arrow. Drag the Tally icon onto the taskbar, or turn it on in Settings → Personalization → Taskbar → Other system tray icons (it's listed as *Windows PowerShell*).
-4. **First click:** the flyout uses its own private Edge profile, so it starts empty. Tap ⚙ → Sync between devices → **Join household** with your code. From then on it stays in sync like your other devices.
+4. **First click:** the flyout keeps its own private copy of Tally, so it starts empty (also after upgrading from the Edge-window version). Tap ⚙ → Sync between devices → **Join household** with your code. From then on it stays in sync like your other devices.
 
 You can also open the compact view in any browser at `…/Finance-App/?mini=1`.
 **Uninstall:** double-click `tray\Uninstall-TallyTray.cmd`.
