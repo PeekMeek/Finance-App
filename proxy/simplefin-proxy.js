@@ -35,6 +35,16 @@ const app = {
       status, headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
     });
 
+    /* ---------- Quick check: open https://<your-worker>/version in any browser ---------- */
+    if (url.pathname === '/version') {
+      return new Response(JSON.stringify({
+        tally_worker: '1.20.2',
+        plaid_keys: !!(env.PLAID_CLIENT_ID && env.PLAID_SECRET),
+        plaid_env: (env.PLAID_ENV || 'production').toLowerCase(),
+        storage: !!env.TALLY_KV, widget_key: !!env.WIDGET_KEY,
+      }, null, 2), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
+    }
+
     /* ---------- Plaid webhook (called by Plaid, not by Tally) ---------- */
     if (url.pathname === '/plaid/webhook' && request.method === 'POST') return plaidWebhook(request, env, ctx);
 

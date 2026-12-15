@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.20.1';
+const APP_VERSION = '1.20.2';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -640,9 +640,15 @@ async function plaidApi(method, path, body) {
   let res;
   try { res = await fetch(workerUrl() + path, { method, headers: { 'Content-Type': 'application/json', 'X-Tally-Key': state.settings.widget.key }, body: body ? JSON.stringify(body) : undefined }); }
   catch { throw new Error('Couldn’t reach your worker — check your connection'); }
-  const d = await res.json().catch(() => null);
-  // A plain-text reply (e.g. "Bad target") means the worker is still running older code without Plaid.
-  if (!res.ok || !d) throw new Error(d?.error || (res.status === 401 ? 'Wrong widget key' : 'Your worker is still running older code — paste the new proxy/simplefin-proxy.js into the worker and press Deploy'));
+  const text = await res.text().catch(() => '');
+  let d = null; try { d = JSON.parse(text); } catch {}
+  if (!res.ok || !d) {
+    if (d?.error) throw new Error(d.error);
+    if (res.status === 401) throw new Error('Wrong widget key');
+    // Plain text back (e.g. "Bad target") = that worker isn't running the Plaid code yet.
+    const host = (() => { try { return new URL(workerUrl()).host; } catch { return workerUrl() || '(no worker URL)'; } })();
+    throw new Error(`${host} replied “${text.trim().slice(0, 60) || res.status}” (${res.status}). That worker isn’t running the Plaid code yet — check it’s the worker you updated, then open ${host}/version to confirm.`);
+  }
   return d;
 }
 function plaidType(pa, orgName) {
@@ -2861,7 +2867,7 @@ function notificationsCard() {
 }
 
 /* ---------- Home value ---------- */
-function workerUrl() { return state.settings.cloud?.url || state.settings.widget?.url || normalizeWorkerUrl(state.settings.proxy) || ''; }
+function workerUrl() { return normalizeWorkerUrl(state.settings.cloud?.url) || normalizeWorkerUrl(state.settings.widget?.url) || normalizeWorkerUrl(state.settings.proxy) || ''; }
 function editHome(a) {
   const e = a?.estimate;
   openModal(`
