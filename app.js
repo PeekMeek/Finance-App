@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.20.2';
+const APP_VERSION = '1.20.3';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -134,6 +134,7 @@ function freshState() {
       push: { enabled: false, goalCheckin: true, budgetAlerts: true, threshold: 90, newTxns: true }, // shared by every device
       plaidOn: false,           // a Plaid bank is linked on the worker → every device checks it
       plaidMap: {},             // { plaidAccountId: tallyAccountId | 'new' } — which Tally account each Plaid account fills
+      notDup: {},               // { 'idA|idB': true } — you said these two accounts are different
       plaidSeen: 0,             // this device: the worker's last Plaid update already merged here
       pushDevice: { endpoint: null },                                                 // this device only
       pay: null,                 // { amount, freq } — take-home pay per paycheck
@@ -698,7 +699,7 @@ function mergePlaid(payload, from) {
           if (a.source === 'simplefin') a.sfExtId = a.extId;
           a.source = 'plaid'; a.extId = pa.id;
         } else if (!target) {
-          const cand = plaidCandidate(pa, item.institution);
+          const cand = plaidCandidate(pa, item.institution) || overlapCandidate(pa, item);
           if (cand) { unmapped.push({ pa, item, cand }); continue; } // ask first
           map[pa.id] = 'new';
         }
@@ -755,6 +756,149 @@ function mergePlaid(payload, from) {
   ui.plaidUnmapped = unmapped;
   return added;
 }
+
+/* ---------- Same account twice (e.g. from SimpleFIN and Plaid) ---------- */
+// How many charges two lists share: same amount, dates within 4 days, each charge used once.
+function countOverlap(listA, listB) {
+  const pool = new Map();
+  for (const t of listB) { const k = t.amount.toFixed(2); (pool.get(k) || pool.set(k, []).get(k)).push(t); }
+  let n = 0;
+  for (const t of listA) {
+    const c = pool.get(t.amount.toFixed(2)); if (!c) continue;
+    const i = c.findIndex(x => Math.abs(daysBetween(x.date, t.date)) <= 4);
+    if (i >= 0) { c.splice(i, 1); n++; }
+  }
+  return n;
+}
+const OVERLAP_DAYS = 90;
+function recentOf(accountId) {
+  const since = addDaysISO(isoDate(new Date()), -OVERLAP_DAYS);
+  return state.transactions.filter(t => t.accountId === accountId && t.date >= since);
+}
+const looksSame = (n, a, b) => n >= 3 && n >= 0.5 * Math.min(a, b);
+// First link: compare Plaid's incoming charges for this account with each existing account.
+function overlapCandidate(pa, item) {
+  const since = addDaysISO(isoDate(new Date()), -OVERLAP_DAYS);
+  const incoming = (item.txns || []).filter(t => t.a === pa.id && (t.ad || t.d) >= since).map(t => ({ amount: round2(-t.amt), date: t.ad || t.d }));
+  if (incoming.length < 3) return null;
+  const group = ACCOUNT_TYPES[plaidType(pa, item.institution)]?.group;
+  let best = null;
+  for (const a of state.accounts) {
+    if (a.source === 'plaid' || a.type === 'property' || ACCOUNT_TYPES[a.type]?.group !== group) continue;
+    if (Object.values(state.settings.plaidMap || {}).includes(a.id)) continue;
+    const mine = recentOf(a.id), n = countOverlap(incoming, mine);
+    if (looksSame(n, incoming.length, mine.length) && (!best || n > best.n)) best = { a, n, sure: true };
+  }
+  return best;
+}
+// Accounts that look like the same real account showing up twice.
+function duplicatePairs() {
+  const notDup = state.settings.notDup || {};
+  const out = [], used = new Set();
+  const plaid = state.accounts.filter(a => a.source === 'plaid' && !a.hidden);
+  for (const p of plaid) {
+    if (used.has(p.id)) continue;
+    const mine = recentOf(p.id);
+    if (mine.length < 3) continue;
+    let best = null;
+    for (const o of state.accounts) {
+      if (o.id === p.id || used.has(o.id) || o.hidden || o.type === 'property' || ACCOUNT_TYPES[o.type]?.group !== ACCOUNT_TYPES[p.type]?.group) continue;
+      if (notDup[[p.id, o.id].sort().join('|')]) continue;
+      if (o.source === 'plaid' && o.plaidItem === p.plaidItem) continue; // two accounts in the same bank login are never the same
+      const theirs = recentOf(o.id), n = countOverlap(mine, theirs);
+      if (looksSame(n, mine.length, theirs.length) && (!best || n > best.n)) best = { o, n };
+    }
+    if (!best) continue;
+    // Keep the account with your history (the non-Plaid one, or the older Plaid login).
+    let keep = best.o, drop = p;
+    if (best.o.source === 'plaid') {
+      const older = (state.transactions.filter(t => t.accountId === p.id).length >= state.transactions.filter(t => t.accountId === best.o.id).length) ? p : best.o;
+      keep = older; drop = older === p ? best.o : p;
+    }
+    used.add(p.id); used.add(best.o.id);
+    out.push({ keep, drop, n: best.n });
+  }
+  return out;
+}
+function duplicatesBanner() {
+  const pairs = duplicatePairs();
+  if (!pairs.length) return '';
+  return `<section class="card dup-card">
+    <div class="card-head"><h2>⚠︎ ${pairs.length === 1 ? 'An account is' : pairs.length + ' accounts are'} in Tally twice</h2></div>
+    <p class="faint">These share the same charges, so their spending is counted twice. Merging keeps one account with all its history, categories and notes, removes the copies, and updates it from Plaid from now on.</p>
+    ${pairs.map(({ keep, drop, n }) => `<div class="settings-acct">
+      <div><div class="acct-name">${esc(acctName(keep))} <span class="faint">=</span> ${esc(acctName(drop))}</div>
+      <div class="acct-sub">${esc(srcLabel(keep))} and ${esc(srcLabel(drop))} · ${n} matching charges in the last ${OVERLAP_DAYS} days</div></div>
+      <div class="btn-row"><button class="btn small primary" data-act="dup-merge" data-keep="${keep.id}" data-drop="${drop.id}">Merge</button><button class="btn small" data-act="dup-ignore" data-keep="${keep.id}" data-drop="${drop.id}">Not the same</button></div>
+    </div>`).join('')}
+  </section>`;
+}
+function srcLabel(a) {
+  const src = a.source === 'plaid' ? 'Plaid' : a.source === 'simplefin' ? 'SimpleFIN' : a.source === 'csv' ? 'CSV' : a.source === 'copilot' ? 'Copilot' : a.source === 'demo' ? 'Sample' : 'Manual';
+  return [a.org, src].filter(Boolean).join(' · ');
+}
+// Fold `drop` into `keep`: matching charges become one (your edits win), the rest move over.
+function mergeAccountsInto(keep, drop) {
+  const keepTx = state.transactions.filter(t => t.accountId === keep.id);
+  const pool = new Map();
+  for (const t of keepTx) { const k = t.amount.toFixed(2); (pool.get(k) || pool.set(k, []).get(k)).push(t); }
+  const gone = new Set();
+  let matched = 0, moved = 0;
+  for (const t of state.transactions.filter(x => x.accountId === drop.id)) {
+    const c = pool.get(t.amount.toFixed(2)) || [];
+    let bi = -1, bg = 5;
+    c.forEach((x, i) => { const g = Math.abs(daysBetween(x.date, t.date)); if (g < bg) { bi = i; bg = g; } });
+    if (bi >= 0) {
+      const x = c.splice(bi, 1)[0];
+      const fromPlaid = t.plaidId && !x.plaidId;
+      if (fromPlaid) { x.plaidId = t.plaidId; x.date = t.date; x.desc = t.desc; x.raw = t.raw; x.pending = t.pending; }
+      if (!x.note && t.note) x.note = t.note;
+      if ((x.category === 'uncategorized' || !x.category) && t.category) x.category = t.category;
+      x.reviewed = !!(x.reviewed || t.reviewed);
+      if (x.excluded == null && t.excluded) x.excluded = t.excluded;
+      if (!x.goalId && t.goalId) x.goalId = t.goalId;
+      gone.add(t.id); matched++;
+    } else { t.accountId = keep.id; moved++; }
+  }
+  state.transactions = state.transactions.filter(t => !gone.has(t.id));
+  // The kept account now follows Plaid (if the copy came from Plaid).
+  if (drop.source === 'plaid' && keep.source !== 'plaid') {
+    if (keep.source === 'simplefin') keep.sfExtId = keep.extId;
+    keep.source = 'plaid'; keep.extId = drop.extId; keep.plaidItem = drop.plaidItem; keep.mask = drop.mask;
+    keep.balance = drop.balance; keep.available = drop.available; keep.balanceDate = drop.balanceDate;
+    state.settings.plaidMap[drop.extId] = keep.id;
+    // Old SimpleFIN pending charges never update again.
+    state.transactions = state.transactions.filter(t => !(t.accountId === keep.id && t.source === 'simplefin' && t.pending && !t.plaidId));
+  } else if (drop.source === 'simplefin' && keep.source === 'plaid') {
+    keep.sfExtId = drop.extId; // stop SimpleFIN re-adding it
+  }
+  if (drop.nickname && !keep.nickname) keep.nickname = drop.nickname;
+  state.accounts = state.accounts.filter(a => a.id !== drop.id);
+  for (const [k, v] of Object.entries(state.settings.plaidMap || {})) if (v === drop.id) state.settings.plaidMap[k] = keep.id;
+  sortTxns(); takeSnapshot();
+  return { matched, moved };
+}
+async function dupMerge(keepId, dropId) {
+  const keep = acct(keepId), drop = acct(dropId);
+  if (!keep || !drop) return;
+  const twoLogins = keep.source === 'plaid' && drop.source === 'plaid' && keep.plaidItem && drop.plaidItem && keep.plaidItem !== drop.plaidItem;
+  if (twoLogins) {
+    // Same bank linked twice through Plaid: keep one login, disconnect the other.
+    const dropItem = drop.plaidItem;
+    const others = state.accounts.filter(a => a.plaidItem === dropItem && a.id !== drop.id);
+    if (others.length && !confirmInline(`${drop.org} is linked twice. Merging disconnects the second link, which also has ${others.map(acctName).join(', ')}. Make sure those are in Tally from the other link too. Continue?`)) return;
+    const r = mergeAccountsInto(keep, drop);
+    try { await plaidApi('POST', '/plaid/remove', { item_id: dropItem }); } catch (e) { toast(e.message); }
+    for (const a of state.accounts) if (a.plaidItem === dropItem) a.plaidItem = null;
+    ui.plaidItems = null; save(); render();
+    return toast(`Merged — ${r.matched} duplicate charges removed, second ${drop.org} link disconnected`);
+  }
+  const r = mergeAccountsInto(keep, drop);
+  save(); render();
+  toast(`Merged — ${r.matched} duplicate charge${r.matched === 1 ? '' : 's'} removed${r.moved ? `, ${r.moved} moved over` : ''}`);
+  if (keep.sfExtId && state.settings.sfAccess) setTimeout(() => toast(`Tip: remove ${keep.org || 'this bank'} from SimpleFIN Bridge so you don’t pay for it twice`), 3200);
+}
+
 let plaidBusy = false;
 // sync: ask the worker to check Plaid first (the sync button); otherwise just collect what the worker already has.
 async function plaidPull({ sync = false, quiet = true, force = false } = {}) {
@@ -1057,7 +1201,7 @@ function openCSVImport(file) {
    Data is encrypted here with the household code before it leaves the device.
    ========================================================================= */
 const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'recurringManual', 'categoriesV2', 'reviewMigrated'];
-const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget', 'push', 'plaidOn', 'plaidMap'];
+const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget', 'push', 'plaidOn', 'plaidMap', 'notDup'];
 const DEVICE_ONLY_WIDGET = ['lastPush', 'lastError'];
 const B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -2088,7 +2232,7 @@ function accountsCard() {
 
 function renderOverview() {
   if (!state.accounts.length) return emptyAccounts();
-  return `<div class="ov-grid">
+  return `${duplicatesBanner()}<div class="ov-grid">
     <div class="ov-col">${spendingCard()}${reviewCard()}</div>
     <div class="ov-col">${netWorthCard()}${topCategoriesCard()}${recurringCard()}</div>
     ${accountsCard()}
@@ -2441,6 +2585,7 @@ function renderSettings() {
   return `
     <div style="margin-bottom:10px"><button class="btn small" data-act="close-settings">← Back</button></div>
 
+    ${duplicatesBanner()}
     ${plaidCard()}
 
     <section class="card">
@@ -3194,6 +3339,8 @@ document.addEventListener('click', async e => {
     case 'goto': if (MINI) { openFull(el.dataset.tab); break; } ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); break;
     case 'sync': syncNow(); break;
     case 'plaid-connect': plaidConnect(); break;
+    case 'dup-merge': dupMerge(el.dataset.keep, el.dataset.drop); break;
+    case 'dup-ignore': (state.settings.notDup ||= {})[[el.dataset.keep, el.dataset.drop].sort().join('|')] = true; save(); render(); break;
     case 'plaid-reconnect': plaidConnect(id); break;
     case 'plaid-remove': plaidRemove(id); break;
     case 'plaid-refresh': plaidRefreshNow(el); break;
