@@ -1,6 +1,6 @@
 /* Tally — personal finance PWA.
- * All data lives on this device (localStorage). Bank data comes from SimpleFIN Bridge
- * (read-only) or CSV imports. Nothing is sent anywhere else.
+ * All data lives on this device (localStorage). Bank data comes from Plaid (through your own
+ * Cloudflare Worker), SimpleFIN Bridge (read-only) or CSV imports. Nothing is sent anywhere else.
  */
 'use strict';
 
@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.19.0';
+const APP_VERSION = '1.20.0';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -131,7 +131,10 @@ function freshState() {
       privacy: false,
       includeRetirement: false, // retirement stays out of net worth unless switched on
       includeHome: false,       // so does your home (value minus any mortgage loan)
-      push: { enabled: false, goalCheckin: true, budgetAlerts: true, threshold: 90 }, // shared by every device
+      push: { enabled: false, goalCheckin: true, budgetAlerts: true, threshold: 90, newTxns: true }, // shared by every device
+      plaidOn: false,           // a Plaid bank is linked on the worker → every device checks it
+      plaidMap: {},             // { plaidAccountId: tallyAccountId | 'new' } — which Tally account each Plaid account fills
+      plaidSeen: 0,             // this device: the worker's last Plaid update already merged here
       pushDevice: { endpoint: null },                                                 // this device only
       pay: null,                 // { amount, freq } — take-home pay per paycheck
       widget: { enabled: false, url: '', key: '', selected: [], showSynced: true, lastPush: null, lastError: null },
@@ -234,7 +237,7 @@ function widgetSummary() {
   const w = state.settings.widget;
   return {
     v: 1, month, monthLabel: new Date().toLocaleDateString('en-US', { month: 'long' }),
-    pushed: Date.now(), synced: state.settings.lastSync || null,
+    pushed: Date.now(), synced: bankSyncedAt() || null,
     budgeted: round2(budgeted), spent: round2(spent), left: round2(budgeted - spent),
     pace: new Date().getDate() / daysInMonth(),
     showSynced: w.showSynced !== false,
@@ -380,10 +383,29 @@ function initials(name) {
 /* =========================================================================
    Categorizing
    ========================================================================= */
-function autoCategory(t, account) {
+function isBankSource(src) { return src === 'simplefin' || src === 'plaid'; }
+// Plaid's own category (personal_finance_category) → Tally category. Detailed codes win over primary ones.
+const PLAID_CATEGORY_MAP = {
+  INCOME: 'income', TRANSFER_IN: 'transfer', TRANSFER_OUT: 'transfer',
+  LOAN_PAYMENTS: 'transfer', LOAN_PAYMENTS_MORTGAGE_PAYMENT: 'mortgage', LOAN_PAYMENTS_CAR_PAYMENT: 'gas',
+  BANK_FEES: 'misc', ENTERTAINMENT: 'misc', ENTERTAINMENT_TV_AND_MOVIES: 'subscriptions', ENTERTAINMENT_MUSIC_AND_AUDIO: 'subscriptions',
+  FOOD_AND_DRINK: 'eating-out', FOOD_AND_DRINK_GROCERIES: 'groceries',
+  GENERAL_MERCHANDISE: 'shopping', HOME_IMPROVEMENT: 'household', MEDICAL: 'health', PERSONAL_CARE: 'misc',
+  GENERAL_SERVICES: 'misc', GENERAL_SERVICES_INSURANCE: 'gas', GENERAL_SERVICES_AUTOMOTIVE: 'gas',
+  GOVERNMENT_AND_NON_PROFIT: 'misc',
+  TRANSPORTATION: 'transportation', TRANSPORTATION_GAS: 'gas', TRANSPORTATION_PARKING: 'transportation', TRANSPORTATION_TOLLS: 'transportation',
+  TRAVEL: 'travel', RENT_AND_UTILITIES: 'utilities', RENT_AND_UTILITIES_RENT: 'misc',
+};
+// Only categories that still exist (you may have deleted some).
+function plaidCategoryMap() {
+  const ok = new Set(allCategories().map(c => c.id));
+  return Object.fromEntries(Object.entries(PLAID_CATEGORY_MAP).filter(([, id]) => ok.has(id)));
+}
+function autoCategory(t, account, pfc) {
   const key = merchantKey(t.desc);
   if (state.rules[key]) return state.rules[key];
   for (const [re, id] of KEYWORD_RULES) if (re.test(t.desc)) return id;
+  if (pfc) { const m = plaidCategoryMap(); const id = m[pfc[0]] || m[pfc[1]]; if (id) return id; }
   if (t.amount > 0) {
     if (account && (account.type === 'credit' || account.type === 'loan')) return 'transfer';
     return 'income';
@@ -509,26 +531,36 @@ function unixToISO(ts) { return isoDate(new Date(ts * 1000)); }
 
 async function syncNow({ quiet = false } = {}) {
   if (ui.syncing) return;
-  if (!state.settings.sfAccess) {
+  const sf = !!state.settings.sfAccess, pl = plaidReady();
+  if (!sf && !pl) {
     if (!quiet) { ui.settingsOpen = true; render(); toast('Connect your accounts first'); }
     return;
   }
   ui.syncing = true; renderSyncStatus();
+  let added = 0, problem = false;
   try {
-    const last = state.settings.lastSync;
-    const start = last ? last - 10 * 86400000 : Date.now() - 60 * 86400000;
-    const data = await sfFetchAccounts(start);
-    const errs = (data.errors || []).concat((data.errlist || []).map(e => e.msg || e.message || JSON.stringify(e)));
-    const { added } = mergeSimpleFIN(data, start);
-    state.settings.lastSync = Date.now();
-    state.settings.lastSyncError = errs.length ? errs.join(' • ') : null;
+    if (pl) {
+      try { added += await plaidPull({ sync: true, quiet: true }); }
+      catch (e) { problem = true; if (!quiet) toast(e.message); }
+    }
+    if (sf) {
+      try {
+        const last = state.settings.lastSync;
+        const start = last ? last - 10 * 86400000 : Date.now() - 60 * 86400000;
+        const data = await sfFetchAccounts(start);
+        const errs = (data.errors || []).concat((data.errlist || []).map(e => e.msg || e.message || JSON.stringify(e)));
+        added += mergeSimpleFIN(data, start).added;
+        state.settings.lastSync = Date.now();
+        state.settings.lastSyncError = errs.length ? errs.join(' • ') : null;
+        if (errs.length) problem = true;
+      } catch (e) {
+        state.settings.lastSyncError = e.message; problem = true;
+        if (!quiet) toast(e.message);
+        console.warn(e);
+      }
+    }
     takeSnapshot(); save(); render();
-    if (!quiet || added) toast(added ? `${added} new transaction${added === 1 ? '' : 's'}` : 'Up to date');
-    if (errs.length) toast('Some accounts need attention — see Settings');
-  } catch (e) {
-    state.settings.lastSyncError = e.message; save();
-    if (!quiet) toast(e.message);
-    console.warn(e);
+    if (!quiet || added) toast(added ? `${added} new transaction${added === 1 ? '' : 's'}` : problem ? 'Some accounts need attention — see Settings' : 'Up to date');
   } finally {
     ui.syncing = false; renderSyncStatus();
     if (ui.settingsOpen) render();
@@ -542,6 +574,7 @@ function mergeSimpleFIN(data, windowStart) {
   const windowStartISO = isoDate(new Date(windowStart));
   for (const sa of data.accounts || []) {
     const orgName = sa.org?.name || orgs[sa.conn_id] || sa.org?.domain || '';
+    if (state.accounts.some(x => x.source === 'plaid' && x.sfExtId === sa.id)) continue; // this account now comes from Plaid
     let a = state.accounts.find(x => x.source === 'simplefin' && x.extId === sa.id);
     const balance = Number(sa.balance);
     if (!a) {
@@ -592,6 +625,281 @@ function maybeAutoSync() {
   const s = state.settings;
   if (!s.sfAccess || !s.autoSyncHours || ui.syncing || !navigator.onLine) return;
   if (!s.lastSync || Date.now() - s.lastSync > s.autoSyncHours * 3600000) syncNow({ quiet: true });
+}
+
+/* =========================================================================
+   Plaid — your worker holds the bank tokens and hears from Plaid the moment
+   something changes; Tally asks the worker for news every minute while open.
+   ========================================================================= */
+const PLAID_RETIREMENT = /401|403|457|ira|roth|pension|retirement|sep|simple|thrift|keogh|profit sharing|tsp|sarsep|lif|rrsp|rrif|stock plan/;
+function plaidReady() { return !!(state?.settings?.plaidOn && pushReady()); }
+function plaidSyncedAt() { return state?.settings?.plaidPulled || 0; }
+function bankSyncedAt() { return Math.max(state?.settings?.lastSync || 0, plaidSyncedAt()); }
+function bankError() { return state?.settings?.lastSyncError || ui.plaidError || null; }
+async function plaidApi(method, path, body) {
+  let res;
+  try { res = await fetch(workerUrl() + path, { method, headers: { 'Content-Type': 'application/json', 'X-Tally-Key': state.settings.widget.key }, body: body ? JSON.stringify(body) : undefined }); }
+  catch { throw new Error('Couldn’t reach your worker — check your connection'); }
+  const d = await res.json().catch(() => null);
+  if (!res.ok || !d) throw new Error(d?.error || (res.status === 404 || res.status === 403 ? 'Your worker needs the new code for Plaid (v1.20)' : `Worker returned ${res.status}`));
+  return d;
+}
+function plaidType(pa, orgName) {
+  const sub = (pa.subtype || '').toLowerCase();
+  if (pa.type === 'credit') return 'credit';
+  if (pa.type === 'loan') return sub === 'mortgage' || sub === 'home equity' ? 'homeloan' : 'loan';
+  if (pa.type === 'investment' || pa.type === 'brokerage') return PLAID_RETIREMENT.test(sub) || guessType(pa.name, orgName, 1) === 'retirement' ? 'retirement' : 'investment';
+  if (pa.type === 'depository') return sub === 'checking' || sub === 'prepaid' || sub === 'paypal' || sub === 'cash management' ? 'checking' : sub === 'hsa' ? 'investment' : 'savings';
+  return guessType(pa.name, orgName, pa.current || 0);
+}
+function plaidBalance(pa, type) {
+  const v = Number(pa.current ?? pa.available ?? 0);
+  return ACCOUNT_TYPES[type]?.asset ? v : -Math.abs(v); // Plaid reports what you owe as a positive number
+}
+// An existing Tally account this Plaid account probably is (same last 4 digits, or same bank + kind of account).
+function plaidCandidate(pa, inst) {
+  const type = plaidType(pa, inst), group = ACCOUNT_TYPES[type]?.group;
+  const pool = state.accounts.filter(a => a.source !== 'plaid' && a.type !== 'property' && ACCOUNT_TYPES[a.type]?.group === group
+    && !Object.values(state.settings.plaidMap || {}).includes(a.id));
+  if (pa.mask) {
+    const hit = pool.find(a => new RegExp(`\\b${pa.mask}\\b|[x•·*]${pa.mask}`).test(`${a.name} ${a.nickname || ''}`));
+    if (hit) return { a: hit, sure: true };
+  }
+  const word = inst.toLowerCase().replace(/[^a-z ]/g, '').split(' ').find(w => w.length > 2 && !['the', 'bank', 'credit', 'union', 'federal'].includes(w));
+  const same = pool.filter(a => word && `${a.org} ${a.name}`.toLowerCase().includes(word));
+  return same.length === 1 ? { a: same[0], sure: false } : null;
+}
+// Returns how many new transactions arrived.
+function mergePlaid(payload, from) {
+  if (state.demo) clearDemo();
+  const map = state.settings.plaidMap ||= {};
+  let added = 0;
+  const unmapped = [];
+  const byPlaid = new Map(), loose = new Map(); // loose: transactions from other sources, by account + amount
+  for (const t of state.transactions) {
+    if (t.plaidId) byPlaid.set(t.plaidId, t);
+    else if (t.source !== 'plaid') { const k = t.accountId + '|' + t.amount.toFixed(2); (loose.get(k) || loose.set(k, []).get(k)).push(t); }
+  }
+  for (const item of payload.items || []) {
+    const acctOf = {};
+    for (const pa of item.accounts || []) {
+      let a = state.accounts.find(x => x.source === 'plaid' && x.extId === pa.id);
+      if (!a) {
+        const target = map[pa.id];
+        if (target && target !== 'new' && acct(target)) {
+          a = acct(target); // fill your existing account from Plaid from now on
+          if (a.source === 'simplefin') a.sfExtId = a.extId;
+          a.source = 'plaid'; a.extId = pa.id;
+        } else if (!target) {
+          const cand = plaidCandidate(pa, item.institution);
+          if (cand) { unmapped.push({ pa, item, cand }); continue; } // ask first
+          map[pa.id] = 'new';
+        }
+        if (!a) {
+          const type = plaidType(pa, item.institution);
+          a = { id: uid(), source: 'plaid', extId: pa.id, name: pa.name, org: item.institution, type, hidden: false };
+          state.accounts.push(a);
+        }
+      }
+      a.plaidItem = item.item_id; a.org = item.institution; a.mask = pa.mask;
+      a.name = pa.mask && !pa.name.includes(pa.mask) ? `${pa.name} ··${pa.mask}` : pa.name;
+      if (!a.typeLocked) a.type = plaidType(pa, item.institution);
+      a.balance = plaidBalance(pa, a.type);
+      a.available = pa.available != null ? Number(pa.available) : null;
+      a.balanceDate = Date.now();
+      acctOf[pa.id] = a;
+    }
+    const seen = new Set();
+    for (const pt of item.txns || []) {
+      const a = acctOf[pt.a];
+      if (!a) continue;
+      seen.add(pt.i);
+      const fields = { accountId: a.id, date: pt.ad || pt.d, amount: round2(-pt.amt), desc: pt.m || pt.n || 'Transaction', raw: pt.n, pending: !!pt.p };
+      let t = byPlaid.get(pt.i);
+      if (!t && pt.pid) t = byPlaid.get(pt.pid);  // the pending charge posted — keep your category, note and review
+      if (!t) {
+        // Same charge already here from SimpleFIN / CSV / Copilot? Take it over instead of adding a copy.
+        let best = null, bestGap = 5;
+        for (const x of loose.get(a.id + '|' + fields.amount.toFixed(2)) || []) {
+          if (x.plaidId) continue;
+          const gap = Math.abs(daysBetween(x.date, fields.date));
+          if (gap < bestGap) { best = x; bestGap = gap; }
+        }
+        t = best;
+      }
+      if (t) {
+        if (t.plaidId && t.plaidId !== pt.i) byPlaid.delete(t.plaidId);
+        Object.assign(t, fields); t.plaidId = pt.i; byPlaid.set(pt.i, t);
+      } else {
+        t = { id: 'pl:' + pt.i, source: 'plaid', plaidId: pt.i, note: '', reviewed: false, ...fields };
+        t.category = autoCategory(t, a, [pt.cd, pt.c]);
+        state.transactions.push(t); byPlaid.set(pt.i, t);
+        added++;
+      }
+    }
+    // Plaid removed it (usually a pending charge that dropped off) → remove it here too.
+    // Old SimpleFIN pending charges in an account Plaid took over never get updated again → drop them.
+    const ids = new Set(Object.values(acctOf).map(a => a.id));
+    state.transactions = state.transactions.filter(t => !ids.has(t.accountId) || !(
+      (t.source === 'plaid' && (!from || t.date >= from) && !seen.has(t.plaidId)) ||
+      (t.source === 'simplefin' && t.pending && !t.plaidId)));
+  }
+  sortTxns();
+  ui.plaidUnmapped = unmapped;
+  return added;
+}
+let plaidBusy = false;
+// sync: ask the worker to check Plaid first (the sync button); otherwise just collect what the worker already has.
+async function plaidPull({ sync = false, quiet = true, force = false } = {}) {
+  if (!plaidReady() || plaidBusy) return 0;
+  plaidBusy = true;
+  try {
+    const from = addDaysISO(isoDate(new Date()), -400);
+    const since = force || sync ? 0 : state.settings.plaidSeen || 0;
+    const d = sync ? await plaidApi('POST', '/plaid/sync', { from }) : await plaidApi('GET', `/plaid/data?since=${since}&from=${from}`);
+    state.settings.plaidPulled = Date.now();
+    ui.plaidItems = d.items ? d.items.map(({ txns, accounts, ...it }) => ({ ...it, accounts: accounts?.length || 0 })) : ui.plaidItems;
+    const login = (d.items || []).filter(it => it.status === 'login').map(it => it.institution);
+    ui.plaidError = login.length ? `${login.join(', ')} needs you to sign in again — Settings → Plaid → Reconnect` : (d.errors?.length ? d.errors.join(' • ') : null);
+    if (d.unchanged) { persist(); return 0; }
+    const added = mergePlaid(d, from);
+    if (!ui.plaidUnmapped?.length) state.settings.plaidSeen = d.updated || Date.now(); // otherwise fetch again after you answer
+    takeSnapshot(); save();
+    if (!$('#modal')?.open) safeRender();
+    if (ui.plaidUnmapped?.length) setTimeout(plaidMapDialog, 300);
+    if (!quiet && added) toast(`${added} new transaction${added === 1 ? '' : 's'}`);
+    return added;
+  } finally { plaidBusy = false; }
+}
+function plaidMapDialog() {
+  const list = ui.plaidUnmapped || [];
+  if (!list.length || $('#modal')?.open) return;
+  openModal(`
+    <h2>New accounts from Plaid</h2>
+    <p class="faint">These look like accounts Tally already has. Pick one to fill it from Plaid from now on — Tally keeps its history, categories and notes and won’t add duplicates. Or keep it as a separate account.</p>
+    ${list.map(({ pa, item, cand }) => `
+      <label class="field"><span><b>${esc(item.institution)}</b> · ${esc(pa.name)}${pa.mask ? ' ··' + esc(pa.mask) : ''}</span>
+        <select class="input" name="m-${esc(pa.id)}">
+          <option value="new">Add as a new account</option>
+          ${state.accounts.filter(a => a.source !== 'plaid' && a.type !== 'property').map(a => `<option value="${a.id}" ${a.id === cand.a.id ? 'selected' : ''}>Use for: ${esc(acctName(a))}${a.org ? ' (' + esc(a.org) + ')' : ''}</option>`).join('')}
+        </select></label>`).join('')}
+    <div class="note">If you pick an account that comes from SimpleFIN, remove that bank from SimpleFIN Bridge afterwards so you’re not paying for it twice.</div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn primary" value="ok">Done</button></div>`,
+    form => {
+      const used = new Set();
+      for (const { pa } of list) {
+        let v = form[`m-${pa.id}`]?.value || 'new';
+        if (v !== 'new' && used.has(v)) v = 'new';
+        used.add(v);
+        state.settings.plaidMap[pa.id] = v;
+      }
+      ui.plaidUnmapped = [];
+      save();
+      plaidPull({ force: true, quiet: false }).catch(e => toast(e.message));
+    });
+}
+function loadPlaidLink() {
+  if (window.Plaid) return Promise.resolve();
+  return new Promise((ok, fail) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdn.plaid.com/link/v2/stable/link-initialize.js';
+    sc.onload = ok; sc.onerror = () => fail(new Error('Couldn’t load Plaid — check your connection'));
+    document.head.appendChild(sc);
+  });
+}
+const PLAID_LINK_KEY = 'tally.plaidLink';
+function plaidRedirectUri() { return location.protocol === 'https:' ? location.origin + location.pathname : undefined; }
+function openPlaidLink(token, itemId, receivedRedirectUri) {
+  const handler = window.Plaid.create({
+    token, receivedRedirectUri,
+    onSuccess: async (publicToken, meta) => {
+      localStorage.removeItem(PLAID_LINK_KEY);
+      try {
+        if (itemId) { toast('Reconnected'); }
+        else {
+          toast(`Linking ${meta?.institution?.name || 'your bank'}…`);
+          await plaidApi('POST', '/plaid/exchange', { public_token: publicToken, institution: meta?.institution || null });
+          state.settings.plaidOn = true; save();
+        }
+        ui.syncing = true; renderSyncStatus();
+        const n = await plaidPull({ sync: true, quiet: true }).finally(() => { ui.syncing = false; renderSyncStatus(); });
+        toast(n ? `${n} transactions added` : 'Linked — Plaid is collecting your history, it shows up here in a few minutes');
+        ui.plaidItems = null; render();
+      } catch (e) { toast(e.message); }
+    },
+    onExit: err => { localStorage.removeItem(PLAID_LINK_KEY); if (err) toast(err.display_message || err.error_message || 'Plaid closed with an error'); },
+  });
+  handler.open();
+}
+async function plaidConnect(itemId) {
+  if (!pushReady()) return toast('Set up the worker URL and widget key first (Home-screen widget section) — Plaid uses the same ones');
+  try {
+    await loadPlaidLink();
+    const { link_token } = await plaidApi('POST', '/plaid/link-token', { redirect_uri: plaidRedirectUri(), item_id: itemId || undefined });
+    // Some banks (Chase, Citi…) send you to their own site and back — remember where we were.
+    localStorage.setItem(PLAID_LINK_KEY, JSON.stringify({ token: link_token, itemId: itemId || null, at: Date.now() }));
+    openPlaidLink(link_token, itemId);
+  } catch (e) { toast(e.message); }
+}
+// Back from a bank's own sign-in page (OAuth): finish linking.
+async function resumePlaidOAuth() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('oauth_state_id')) return;
+  const saved = JSON.parse(localStorage.getItem(PLAID_LINK_KEY) || 'null');
+  const back = location.href;
+  history.replaceState(null, '', location.pathname + location.hash);
+  if (!saved || Date.now() - saved.at > 30 * 60000 || !state) return;
+  try { await loadPlaidLink(); openPlaidLink(saved.token, saved.itemId, back); } catch (e) { toast(e.message); }
+}
+async function plaidRemove(itemId) {
+  const it = (ui.plaidItems || []).find(x => x.item_id === itemId);
+  if (!confirmInline(`Disconnect ${it?.institution || 'this bank'} from Plaid? Its accounts and transactions stay in Tally; they just stop updating.`)) return;
+  try {
+    await plaidApi('POST', '/plaid/remove', { item_id: itemId });
+    for (const a of state.accounts) if (a.plaidItem === itemId) a.plaidItem = null;
+    const left = (await plaidApi('GET', '/plaid/items')).items;
+    ui.plaidItems = left; state.settings.plaidOn = left.length > 0; save(); render(); toast('Disconnected');
+  } catch (e) { toast(e.message); }
+}
+async function plaidRefreshNow(btn) {
+  btn.disabled = true; btn.textContent = 'Asking your banks…';
+  try {
+    await plaidApi('POST', '/plaid/refresh', {});
+    toast('Asked your banks — anything new shows up in a minute or two');
+    setTimeout(() => plaidPull({ quiet: false }), 45000); setTimeout(() => plaidPull({ quiet: false }), 110000);
+  } catch (e) { toast(e.message); }
+  btn.disabled = false; btn.textContent = 'Ask banks now';
+}
+async function loadPlaidItems() {
+  if (ui.plaidItems || ui.plaidLoading || !pushReady()) return;
+  ui.plaidLoading = true;
+  try {
+    ui.plaidItems = (await plaidApi('GET', '/plaid/items')).items;
+    if (ui.plaidItems.length && !state.settings.plaidOn) { state.settings.plaidOn = true; save(); }
+  } catch (e) { ui.plaidItems = []; ui.plaidItemsError = e.message; }
+  ui.plaidLoading = false;
+  if (ui.settingsOpen) safeRender();
+}
+function plaidCard() {
+  if (ui.settingsOpen && !ui.plaidItems && pushReady()) setTimeout(loadPlaidItems, 0);
+  const items = ui.plaidItems || [];
+  return `<section class="card" id="plaid-card">
+    <div class="card-head"><h2>⚡ Plaid <span class="faint" style="font-weight:500">— fast updates</span></h2><span class="pill">${items.length ? items.length + ' bank' + (items.length === 1 ? '' : 's') : 'Not connected'}</span></div>
+    <p class="faint">Plaid tells your worker as soon as a bank has new transactions (usually within minutes, pending charges included), and Tally picks them up within a minute while it’s open. Your bank tokens stay on your worker.</p>
+    ${!pushReady() ? '<div class="note warn">Set up the worker URL and widget key first (Home-screen widget section) — Plaid uses the same ones.</div>' : ''}
+    ${ui.plaidItemsError ? `<div class="note warn">${esc(ui.plaidItemsError)}</div>` : ''}
+    ${HOST ? '<div class="note">Connect banks from a browser (Chrome/Edge/Safari) rather than this tray window — some banks open their own sign-in page.</div>' : ''}
+    ${items.map(it => `<div class="settings-acct">
+        <div><div class="acct-name">${esc(it.institution)} ${it.status === 'login' ? '<span class="pill warn-pill">sign in again</span>' : it.status === 'error' ? '<span class="pill warn-pill">problem</span>' : ''}</div>
+        <div class="acct-sub">${it.synced ? 'Updated ' + timeAgo(it.synced) : 'Waiting for first update'}${it.error ? ' · ' + esc(it.error) : ''}</div></div>
+        <div class="btn-row">${it.status !== 'ok' ? `<button class="btn small primary" data-act="plaid-reconnect" data-id="${esc(it.item_id)}">Reconnect</button>` : ''}<button class="btn small" data-act="plaid-remove" data-id="${esc(it.item_id)}">Disconnect</button></div>
+      </div>`).join('')}
+    <div class="btn-row" style="margin-top:10px">
+      <button class="btn primary" data-act="plaid-connect" ${pushReady() ? '' : 'disabled'}>+ Connect a bank</button>
+      ${items.length ? '<button class="btn" data-act="sync">Check now</button><button class="btn" data-act="plaid-refresh">Ask banks now</button>' : ''}
+    </div>
+    ${items.length ? `<p class="faint" style="margin-top:10px">Last checked ${plaidSyncedAt() ? timeAgo(plaidSyncedAt()) : 'never'} on this device. “Ask banks now” makes Plaid contact your banks right away — Plaid bills it separately, so it may not be on your plan.</p>` : ''}
+  </section>`;
 }
 
 /* =========================================================================
@@ -660,7 +968,7 @@ function openCSVImport(file) {
     };
     const opts = headers.map((h, i) => `<option value="${i}">${esc(h || `Column ${i + 1}`)}</option>`).join('');
     const sel = (name, v, allowNone) => `<select class="input" name="${name}">${allowNone ? '<option value="-1">—</option>' : ''}${opts.replace(`value="${v}"`, `value="${v}" selected`)}</select>`;
-    const importable = state.accounts.filter(a => a.source !== 'simplefin');
+    const importable = state.accounts.filter(a => !isBankSource(a.source));
     const defaultName = isApple ? 'Apple Card' : isAmex ? 'American Express' : file.name.replace(/\.csv$/i, '');
     const preselect = importable.find(a => a.name.toLowerCase() === defaultName.toLowerCase());
 
@@ -742,7 +1050,7 @@ function openCSVImport(file) {
    Data is encrypted here with the household code before it leaves the device.
    ========================================================================= */
 const SHARED_KEYS = ['accounts', 'transactions', 'categories', 'budgetOverrides', 'rules', 'goals', 'snapshots', 'recurringIgnored', 'recurringManual', 'categoriesV2', 'reviewMigrated'];
-const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget', 'push'];
+const SHARED_SETTINGS = ['sfAccess', 'proxy', 'autoSyncHours', 'lastSync', 'includeRetirement', 'includeHome', 'pay', 'widget', 'push', 'plaidOn', 'plaidMap'];
 const DEVICE_ONLY_WIDGET = ['lastPush', 'lastError'];
 const B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -846,9 +1154,10 @@ function merge3(b, l, r, pref = 'local', field = '') {
 function dedupeAccounts(doc) {
   const seen = {}, remap = {};
   doc.accounts = (doc.accounts || []).filter(a => {
-    if (a.source !== 'simplefin' || !a.extId) return true;
-    if (seen[a.extId]) { remap[a.id] = seen[a.extId]; return false; }
-    seen[a.extId] = a.id; return true;
+    if (!isBankSource(a.source) || !a.extId) return true;
+    const k = a.source + ':' + a.extId;
+    if (seen[k]) { remap[a.id] = seen[k]; return false; }
+    seen[k] = a.id; return true;
   });
   if (Object.keys(remap).length) for (const t of doc.transactions || []) if (remap[t.accountId]) t.accountId = remap[t.accountId];
 }
@@ -1370,8 +1679,8 @@ function renderMiniStatus() {
   $('#mini-sync')?.classList.toggle('spinning', !!(ui.syncing || ui.cloudSyncing));
   if (!state) { el.innerHTML = '<i class="dot off"></i>Not set up yet'; return; }
   const c = state.settings.cloud || {};
-  const last = Math.max(c.last || 0, state.settings.lastSync || 0);
-  const err = c.error || state.settings.lastSyncError;
+  const last = Math.max(c.last || 0, bankSyncedAt());
+  const err = c.error || bankError();
   const review = state.accounts.length ? reviewQueue().length : 0;
   el.innerHTML = ui.syncing || ui.cloudSyncing ? '<i class="dot busy"></i>Syncing…'
     : `<i class="dot ${err ? 'warn' : last ? '' : 'off'}"></i>${err ? 'Sync problem' : last ? 'Synced ' + timeAgo(last) : 'Not synced yet'}${review ? ` · ${review} to review` : ''}`;
@@ -1381,8 +1690,8 @@ function renderSyncStatus() {
   const el = $('#sync-status'), btn = $('#btn-sync');
   btn.classList.toggle('spinning', ui.syncing);
   if (state && ui.cloudSyncing) { el.textContent = 'Syncing…'; return; }
-  if (!state || !state.settings.sfAccess) { el.textContent = ''; return; }
-  el.textContent = ui.syncing ? 'Syncing…' : (state.settings.lastSyncError ? '⚠︎ ' : '') + (state.settings.lastSync ? timeAgo(state.settings.lastSync) : '');
+  if (!state || (!state.settings.sfAccess && !plaidReady())) { el.textContent = ''; return; }
+  el.textContent = ui.syncing ? 'Syncing…' : (bankError() ? '⚠︎ ' : '') + (bankSyncedAt() ? timeAgo(bankSyncedAt()) : '');
 }
 
 function renderWelcome() {
@@ -2125,8 +2434,10 @@ function renderSettings() {
   return `
     <div style="margin-bottom:10px"><button class="btn small" data-act="close-settings">← Back</button></div>
 
+    ${plaidCard()}
+
     <section class="card">
-      <div class="card-head"><h2>Bank connection</h2><span class="pill">${connected ? 'SimpleFIN connected' : 'Not connected'}</span></div>
+      <div class="card-head"><h2>SimpleFIN</h2><span class="pill">${connected ? 'Connected' : 'Not connected'}</span></div>
       ${connected ? `
         <p class="faint">Last sync: ${s.lastSync ? new Date(s.lastSync).toLocaleString() : 'never'}. Tally checks for new transactions when you open it and every ${s.autoSyncHours} hours while it’s open.</p>
         ${s.lastSyncError ? `<div class="note warn">${esc(s.lastSyncError)}</div>` : ''}
@@ -2163,7 +2474,7 @@ function renderSettings() {
       <div class="card-head"><h2>Accounts</h2><div class="btn-row"><button class="btn small" data-act="add-home">🏠 Home</button><button class="btn small" data-act="add-manual">+ Manual account</button></div></div>
       ${state.accounts.length ? state.accounts.map(a => `
         <div class="settings-acct">
-          <div><div class="acct-name">${esc(acctName(a))} ${a.hidden ? '<span class="pill">hidden</span>' : ''}</div><div class="acct-sub">${esc([a.org, a.source === 'simplefin' ? 'SimpleFIN' : a.source === 'csv' ? 'CSV' : a.source === 'demo' ? 'Sample' : 'Manual'].filter(Boolean).join(' · '))} · <span class="num">${money(a.balance)}</span></div></div>
+          <div><div class="acct-name">${esc(acctName(a))} ${a.hidden ? '<span class="pill">hidden</span>' : ''}</div><div class="acct-sub">${esc([a.org, a.source === 'plaid' ? 'Plaid' : a.source === 'simplefin' ? 'SimpleFIN' : a.source === 'csv' ? 'CSV' : a.source === 'demo' ? 'Sample' : 'Manual'].filter(Boolean).join(' · '))} · <span class="num">${money(a.balance)}</span></div></div>
           <button class="btn small" data-act="edit-account" data-id="${a.id}">Edit</button>
         </div>`).join('') : '<p class="faint">No accounts yet.</p>'}
     </section>
@@ -2309,7 +2620,7 @@ function editTxn(id) {
   const t = state.transactions.find(x => x.id === id);
   if (!t) return;
   const a = acct(t.accountId);
-  const editable = t.source !== 'simplefin';
+  const editable = !isBankSource(t.source) && !t.plaidId;
   openModal(`
     <h2>${esc(prettyDesc(t.desc))}</h2>
     <p class="faint num">${money(t.amount, { sign: true })} · ${dayLabel(t.date)} · ${esc(acctName(a))}${t.pending ? ' · pending' : ''}</p>
@@ -2405,17 +2716,17 @@ function editAccount(id) {
   const a = acct(id);
   if (!a) return;
   if (a.type === 'property') return editHome(a);
-  const balanceEditable = a.source !== 'simplefin';
+  const balanceEditable = !isBankSource(a.source);
   const isDebt = !ACCOUNT_TYPES[a.type].asset;
   openModal(`
     <h2>${esc(acctName(a))}</h2>
-    <p class="faint">${esc([a.org, a.source === 'simplefin' ? 'Synced via SimpleFIN' : a.source === 'csv' ? 'Imported from CSV' : a.source === 'demo' ? 'Sample account' : 'Manual account'].filter(Boolean).join(' · '))}</p>
+    <p class="faint">${esc([a.org, a.source === 'plaid' ? 'Synced via Plaid' : a.source === 'simplefin' ? 'Synced via SimpleFIN' : a.source === 'csv' ? 'Imported from CSV' : a.source === 'demo' ? 'Sample account' : 'Manual account'].filter(Boolean).join(' · '))}</p>
     <label class="field"><span>Display name</span><input class="input" name="nickname" value="${esc(a.nickname || a.name)}"></label>
     <label class="field"><span>Account type</span><select class="input" name="type">${Object.entries(ACCOUNT_TYPES).map(([k, v]) => `<option value="${k}" ${a.type === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
     ${balanceEditable ? `<label class="field"><span>${isDebt ? 'Amount owed right now' : 'Current balance'}</span><input class="input" name="balance" type="number" step="0.01" value="${isDebt ? Math.abs(a.balance) : a.balance}"></label>` : ''}
     <label class="check"><input type="checkbox" name="hidden" ${a.hidden ? 'checked' : ''}> Hide this account (leave it out of totals and budget)</label>
     <div class="modal-actions">
-      ${a.source !== 'simplefin' ? '<button class="btn danger" value="delete" formnovalidate>Delete</button><span class="spacer"></span>' : ''}
+      ${!isBankSource(a.source) ? '<button class="btn danger" value="delete" formnovalidate>Delete</button><span class="spacer"></span>' : ''}
       <button class="btn" value="cancel" formnovalidate>Cancel</button>
       <button class="btn primary" value="ok">Save</button>
     </div>`,
@@ -2457,15 +2768,17 @@ function pushConfig() {
   const month = monthKey(new Date()), p = state.settings.push;
   const known = {};
   for (const t of state.transactions) {
-    if (t.source !== 'simplefin' || !t.date.startsWith(month)) continue;
-    known[t.id] = { c: t.category, ...(t.excluded || isExcluded(t.category) ? { x: 1 } : {}), ...(t.goalId && goalById(t.goalId) ? { g: 1 } : {}) };
+    if (!(t.source === 'simplefin' || t.plaidId) || !t.date.startsWith(month)) continue;
+    known[t.plaidId ? 'pl:' + t.plaidId : t.id] = { c: t.category, ...(t.excluded || isExcluded(t.category) ? { x: 1 } : {}), ...(t.goalId && goalById(t.goalId) ? { g: 1 } : {}) };
   }
   return {
-    enabled: !!p.enabled, goalCheckin: !!p.goalCheckin, budgetAlerts: !!p.budgetAlerts, threshold: p.threshold || 90,
+    enabled: !!p.enabled, goalCheckin: !!p.goalCheckin, budgetAlerts: !!p.budgetAlerts, threshold: p.threshold || 90, newTxns: p.newTxns !== false,
     tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York', month,
     appUrl: location.href.split('#')[0].split('?')[0],
     sfAccess: p.budgetAlerts ? state.settings.sfAccess : null,
     spendAccounts: state.accounts.filter(a => a.source === 'simplefin' && !a.hidden && SPENDING_TYPES.has(a.type)).map(a => a.extId),
+    plaidSpend: state.accounts.filter(a => a.source === 'plaid' && !a.hidden && SPENDING_TYPES.has(a.type)).map(a => a.extId),
+    pfcMap: plaidCategoryMap(),
     budgets: budgetCategories().map(c => ({ id: c.id, name: c.name, emoji: c.emoji, budget: budgetFor(c.id, month) })).filter(c => c.budget > 0),
     excludedCats: state.categories.filter(c => c.excluded).map(c => c.id),
     rules: state.rules, keywordRules: KEYWORD_RULES.map(([re, id]) => [re.source, re.flags, id]), known,
@@ -2535,7 +2848,8 @@ function notificationsCard() {
     <label class="check"><input type="checkbox" id="pn-goal" ${p.goalCheckin ? 'checked' : ''}><span>🎯 Month-end goal check-in <span class="faint">— evening of the last day of the month</span></span></label>
     <label class="check"><input type="checkbox" id="pn-budget" ${p.budgetAlerts ? 'checked' : ''}><span>📊 Budget warnings when a category reaches
       <select class="input" id="pn-threshold" style="width:auto;padding:2px 6px;display:inline-block;margin:0 2px">${[75, 80, 90].map(v => `<option value="${v}" ${p.threshold === v ? 'selected' : ''}>${v}%</option>`).join('')}</select> and when it goes over</span></label>
-    ${p.budgetAlerts ? '<p class="faint" style="margin:-4px 0 10px 26px">Your worker checks every 3 hours between 7 am and 10 pm. To do that it keeps your SimpleFIN link, so it can read your transactions.</p>' : ''}
+    ${p.budgetAlerts ? '<p class="faint" style="margin:-4px 0 10px 26px">Between 7 am and 10 pm. Plaid banks are checked the moment a charge arrives; SimpleFIN banks every 3 hours (for those your worker keeps your SimpleFIN link so it can read your transactions).</p>' : ''}
+    <label class="check"><input type="checkbox" id="pn-newtxn" ${p.newTxns !== false ? 'checked' : ''}><span>💳 New transactions as they arrive <span class="faint">— Plaid banks only, like “−$42.18 Meijer”</span></span></label>
     <div class="btn-row">
       ${on ? '<button class="btn" data-act="pn-off">Turn off for this device</button>' : '<button class="btn primary" data-act="pn-on">Turn on for this device</button>'}
       <button class="btn" data-act="pn-save">Save</button>
@@ -2872,11 +3186,15 @@ document.addEventListener('click', async e => {
     case 'close-settings': ui.settingsOpen = false; render(); break;
     case 'goto': if (MINI) { openFull(el.dataset.tab); break; } ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); break;
     case 'sync': syncNow(); break;
+    case 'plaid-connect': plaidConnect(); break;
+    case 'plaid-reconnect': plaidConnect(id); break;
+    case 'plaid-remove': plaidRemove(id); break;
+    case 'plaid-refresh': plaidRefreshNow(el); break;
     case 'pn-on': enablePushHere(); break;
     case 'pn-off': disablePushHere(); break;
     case 'pn-save': {
       const p = state.settings.push;
-      p.goalCheckin = $('#pn-goal').checked; p.budgetAlerts = $('#pn-budget').checked; p.threshold = +$('#pn-threshold').value;
+      p.goalCheckin = $('#pn-goal').checked; p.budgetAlerts = $('#pn-budget').checked; p.threshold = +$('#pn-threshold').value; p.newTxns = $('#pn-newtxn').checked;
       save(); if (p.enabled && pushReady()) uploadPushConfig(true).then(() => toast('Notification settings saved')); else toast('Saved'); render(); break;
     }
     case 'pn-test': pushApi('POST', '/push/test').then(r => toast(r.sent ? `Sent to ${r.sent} device${r.sent === 1 ? '' : 's'}` : 'No devices received it — try turning notifications off and on')).catch(e => toast(e.message)); break;
@@ -3073,13 +3391,16 @@ if (MINI) {
   on('mini-goals', () => openFull('goals'));
   on('mini-full', () => openFull('overview'));
   // The tray window calls this each time it pops up.
-  window.tallyShown = () => { if (!state) return; (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); safeRender(); }); };
+  window.tallyShown = () => { if (!state) return; (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { pollPlaid(); maybeAutoSync(); safeRender(); }); };
   setInterval(renderMiniStatus, 30000);
 } else if (TITLES[location.hash.slice(1)]) ui.tab = location.hash.slice(1);
 if (state) { takeSnapshot(); save(); }
 render();
-(cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); maybeRefreshHomes(); setTimeout(maybeCheckin, 600); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state) { (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { maybeAutoSync(); safeRender(); maybeCheckin(); }); } });
+(cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { pollPlaid(); maybeAutoSync(); maybeRefreshHomes(); setTimeout(maybeCheckin, 600); resumePlaidOAuth(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state) { (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { pollPlaid(); maybeAutoSync(); safeRender(); maybeCheckin(); }); } });
+// Plaid news: the worker hears from Plaid instantly; ask it every minute while Tally is on screen (a tiny request when nothing changed).
+function pollPlaid() { if (state && plaidReady() && navigator.onLine) plaidPull({ quiet: false }).catch(e => { ui.plaidError = e.message; renderSyncStatus(); }); }
+setInterval(() => { if (document.visibilityState === 'visible') pollPlaid(); }, 60000);
 setInterval(() => state && maybeAutoSync(), 5 * 60000);
 setInterval(() => { if (state && document.visibilityState === 'visible') cloudSync(); }, 90000);
 window.addEventListener('online', () => state && maybeAutoSync());

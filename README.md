@@ -18,6 +18,37 @@ When you change files, bump `CACHE` in `sw.js`. Open copies of the app will then
 
 > **Privacy:** the repo only holds the app code. Your balances and transactions never go into it.
 
+## Faster transactions with Plaid (recommended)
+
+SimpleFIN only refreshes from your banks about once a day. Plaid tells your worker as soon as a bank has something new (pending charges included), and Tally picks it up within a minute while it's open. You can use both: banks Plaid can't reach stay on SimpleFIN or CSV.
+
+**1. Plaid account (free Trial plan, up to 10 bank logins)**
+- Sign up at <https://dashboard.plaid.com/signup>. A new US team gets the **Trial** plan, which works with real bank data. Answer the short questionnaire (personal / hobby use).
+- Dashboard → **Developers → Keys**: copy your **client_id** and your **Production secret**.
+- Dashboard → **Developers → API → Allowed redirect URIs**: add `https://peekmeek.github.io/Finance-App/` (needed for banks that use their own sign-in page, like Citi for the Costco Visa).
+
+**2. Worker (dash.cloudflare.com → your worker)**
+- **Edit code** → paste the new `proxy/simplefin-proxy.js` → **Deploy**.
+- **Settings → Variables and Secrets**, add:
+  - Secret `PLAID_CLIENT_ID` = your client_id
+  - Secret `PLAID_SECRET` = your Production secret
+  - Text variable `PLAID_ENV` = `production` (use `sandbox` with the Sandbox secret if you want to try it with fake banks first)
+- The worker URL and widget key you already set up are used for Plaid too, and so is the hourly Cron Trigger (a safety net in case Plaid's alert is missed).
+
+**3. Tally**
+- Settings → **⚡ Plaid → + Connect a bank**. Do this in a normal browser tab (Safari, Chrome or Edge), not the Windows tray window.
+- Sign in to each bank in Plaid's window: LOC Credit Union, American Express, Citi (Costco Visa), your retirement providers.
+- If Tally already has that account from SimpleFIN or a Copilot/CSV import, it asks whether Plaid should **take over** that account. Say yes: Tally keeps the history, categories and notes, matches charges it already has instead of adding copies, and stops reading that account from SimpleFIN. Then remove the bank from SimpleFIN Bridge so you don't pay for it twice.
+- Plaid collects about a year of history in the background; it shows up within a few minutes.
+- You only connect once. Your wife's phone and the desktop pick up the same banks automatically.
+
+**Good to know**
+- **Check now** (or the sync button) asks the worker to fetch whatever Plaid already has. **Ask banks now** makes Plaid contact the banks immediately. Plaid bills that separately, so it may not work on the Trial plan; everything still arrives on its own.
+- When a bank needs you to sign in again (password change, every few months for some banks), the header shows ⚠︎ and Settings → Plaid shows **Reconnect**.
+- **Notifications → 💳 New transactions as they arrive** sends "−$42.18 Meijer" to your phones as charges appear, and budget warnings for Plaid banks fire right away instead of every 3 hours.
+- Apple Card probably won't show up in Plaid for a web app. If it doesn't, keep importing its CSV.
+- Your bank tokens are kept only on your worker. The worker checks that every Plaid alert is signed by Plaid, and Tally can only talk to it with your widget key.
+
 ## Connecting accounts (SimpleFIN Bridge)
 Tally reads accounts through [SimpleFIN Bridge](https://bridge.simplefin.org). It's read-only and costs $15/year.
 1. At bridge.simplefin.org, add LOC Credit Union, American Express, Citi (Costco Anywhere Visa) and your retirement provider(s).
