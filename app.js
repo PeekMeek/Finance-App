@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.20.3';
+const APP_VERSION = '1.20.4';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -384,6 +384,8 @@ function initials(name) {
 /* =========================================================================
    Categorizing
    ========================================================================= */
+// Remember when you last changed a transaction, so sync knows which device's edit is newest.
+function touch(t) { t.edited = Date.now(); return t; }
 function isBankSource(src) { return src === 'simplefin' || src === 'plaid'; }
 // Plaid's own category (personal_finance_category) → Tally category. Detailed codes win over primary ones.
 const PLAID_CATEGORY_MAP = {
@@ -683,6 +685,7 @@ function mergePlaid(payload, from) {
   const map = state.settings.plaidMap ||= {};
   let added = 0;
   const unmapped = [];
+  const reviewCutoff = addDaysISO(isoDate(new Date()), -14);
   const byPlaid = new Map(), loose = new Map(); // loose: transactions from other sources, by account + amount
   for (const t of state.transactions) {
     if (t.plaidId) byPlaid.set(t.plaidId, t);
@@ -739,7 +742,8 @@ function mergePlaid(payload, from) {
         if (t.plaidId && t.plaidId !== pt.i) byPlaid.delete(t.plaidId);
         Object.assign(t, fields); t.plaidId = pt.i; byPlaid.set(pt.i, t);
       } else {
-        t = { id: 'pl:' + pt.i, source: 'plaid', plaidId: pt.i, note: '', reviewed: false, ...fields };
+        // Plaid back-fills about a year of history; only recent charges need your review.
+        t = { id: 'pl:' + pt.i, source: 'plaid', plaidId: pt.i, note: '', reviewed: fields.date < reviewCutoff, ...fields };
         t.category = autoCategory(t, a, [pt.cd, pt.c]);
         state.transactions.push(t); byPlaid.set(pt.i, t);
         added++;
@@ -854,7 +858,7 @@ function mergeAccountsInto(keep, drop) {
       if (fromPlaid) { x.plaidId = t.plaidId; x.date = t.date; x.desc = t.desc; x.raw = t.raw; x.pending = t.pending; }
       if (!x.note && t.note) x.note = t.note;
       if ((x.category === 'uncategorized' || !x.category) && t.category) x.category = t.category;
-      x.reviewed = !!(x.reviewed || t.reviewed);
+      x.reviewed = !!(x.reviewed || t.reviewed); touch(x);
       if (x.excluded == null && t.excluded) x.excluded = t.excluded;
       if (!x.goalId && t.goalId) x.goalId = t.goalId;
       gone.add(t.id); matched++;
@@ -1275,15 +1279,22 @@ function arrayKey(...arrs) {
 }
 // base = what both sides last agreed on; local = this device; remote = the cloud copy.
 // Whatever changed on only one side wins; if both changed the same field, `pref` decides.
+const TXN_USER_FIELDS = new Set(['category', 'note', 'excluded', 'goalId']);
 function merge3(b, l, r, pref = 'local', field = '') {
   if (same(l, r)) return l;
   if (same(b, l)) return r;
   if (same(b, r)) return l;
   if (l === undefined || r === undefined) return l === undefined ? r : l; // deleted on one side, edited on the other → keep the edit
+  // "Reviewed" only ever goes from no to yes, so a yes on any device wins.
+  if (field === 'reviewed' && typeof l === 'boolean' && typeof r === 'boolean') return l || r;
   if (isObj(l) && isObj(r)) {
     const out = {}, bb = isObj(b) ? b : {};
+    // Two devices changed the same transaction (or both got it from Plaid on their own):
+    // your edits — category, note, exclude, goal — come from whichever device you edited it on last.
+    let p = pref;
+    if (field === 'transactions' && (l.edited || r.edited) && l.edited !== r.edited) p = (l.edited || 0) > (r.edited || 0) ? 'local' : 'remote';
     for (const k of new Set([...Object.keys(l), ...Object.keys(r)])) {
-      const v = merge3(bb[k], l[k], r[k], pref, k);
+      const v = merge3(bb[k], l[k], r[k], TXN_USER_FIELDS.has(k) ? p : pref, k);
       if (v !== undefined) out[k] = v;
     }
     return out;
@@ -1299,7 +1310,7 @@ function merge3(b, l, r, pref = 'local', field = '') {
       return out;
     }
   }
-  if (typeof l === 'number' && typeof r === 'number' && /^(lastSync|balanceDate|promptedThrough)$/.test(field)) return Math.max(l, r);
+  if (typeof l === 'number' && typeof r === 'number' && /^(lastSync|balanceDate|promptedThrough|edited)$/.test(field)) return Math.max(l, r);
   return pref === 'remote' ? r : l;
 }
 function dedupeAccounts(doc) {
@@ -1624,6 +1635,7 @@ function runCopilotImport(recs, sign, map, opt) {
       used.add(best.id); res.matched++;
       if (opt.useCats && (best.category !== catId || !!best.excluded !== exTxn)) { best.category = catId; if (exTxn) best.excluded = true; else delete best.excluded; res.recategorized++; }
       if (opt.markReviewed) best.reviewed = true;
+      touch(best);
       if (r.note && !best.note) best.note = r.note;
     } else if (opt.addMissing) {
       const t = { id: 'cp:' + uid(), accountId: target, source: 'copilot', date: r.date, amount, desc: r.name, pending: r.pending, note: r.note, category: catId, reviewed: true };
@@ -2081,7 +2093,7 @@ function reviewCard() {
     ${q.length ? `<div class="rv-foot">
       <div class="faint">${ui.reviewPage * REVIEW_PAGE + 1}–${ui.reviewPage * REVIEW_PAGE + page.length} of ${q.length}
         <button class="icon-btn sm" data-act="review-page" data-d="-1" ${ui.reviewPage === 0 ? 'disabled' : ''}>‹</button><button class="icon-btn sm" data-act="review-page" data-d="1" ${ui.reviewPage >= pages - 1 ? 'disabled' : ''}>›</button></div>
-      <button class="btn small outline" data-act="review-page-done">✓ Mark ${page.length} as reviewed</button>
+      <div class="btn-row">${q.length > page.length ? `<button class="btn small" data-act="review-everything">Mark all ${q.length}</button>` : ''}<button class="btn small outline" data-act="review-page-done">✓ Mark ${page.length} as reviewed</button></div>
     </div>` : ''}
   </section>`;
 }
@@ -2805,7 +2817,7 @@ function editTxn(id) {
     form => {
       const f = Object.fromEntries(new FormData(form));
       const changed = f.category !== t.category;
-      t.category = f.category; t.note = f.note.trim(); t.reviewed = true;
+      t.category = f.category; t.note = f.note.trim(); t.reviewed = true; touch(t);
       if (f.excluded) { t.excluded = true; delete f.goalId; delete t.goalId; } else delete t.excluded;
       if ('recurWas' in f) {
         const key = merchantKey(t.desc);
@@ -2826,7 +2838,7 @@ function editTxn(id) {
         if (key) {
           state.rules[key] = f.category;
           let n = 0;
-          for (const o of state.transactions) if (o !== t && merchantKey(o.desc) === key && o.category !== f.category) { o.category = f.category; n++; }
+          for (const o of state.transactions) if (o !== t && merchantKey(o.desc) === key && o.category !== f.category) { o.category = f.category; touch(o); n++; }
           if (n) toast(`Also updated ${n} other ${prettyDesc(key)} transaction${n === 1 ? '' : 's'}`);
         }
       }
@@ -3143,7 +3155,7 @@ function editBudget(catId) {
       if (v === 'delete') {
         if (!confirmInline(`Delete “${c.name}”? Its transactions move to Uncategorized.`)) return false;
         state.categories = state.categories.filter(x => x.id !== catId);
-        for (const t of state.transactions) if (t.category === catId) t.category = 'uncategorized';
+        for (const t of state.transactions) if (t.category === catId) { t.category = 'uncategorized'; touch(t); }
         for (const k in state.rules) if (state.rules[k] === catId) delete state.rules[k];
         save(); render();
       }
@@ -3212,7 +3224,7 @@ function editGoal(id) {
       if (v === 'delete') {
         const linked = goalExpenses(g).length;
         if (!confirmInline(`Delete “${g.name}”?${linked ? ` Its ${linked} expense${linked === 1 ? '' : 's'} will count toward your budget again.` : ''}`)) return false;
-        for (const t of goalExpenses(g)) delete t.goalId;
+        for (const t of goalExpenses(g)) { delete t.goalId; touch(t); }
         state.goals = state.goals.filter(x => x.id !== id); save(); render();
       } else if (v.startsWith('rm:')) {
         g.contributions = g.contributions.filter(c => c.id !== v.slice(3)); save(); render();
@@ -3419,11 +3431,16 @@ document.addEventListener('click', async e => {
     case 'show-uncat': ui.tab = 'transactions'; ui.txnFilter = 'uncategorized'; render(); window.scrollTo(0, 0); break;
     case 'add-goal': editGoal(null); break;
     case 'edit-pay': editPay(); break;
-    case 'review-one': { const t = state.transactions.find(x => x.id === id); if (t) { t.reviewed = true; save(); render(); } break; }
+    case 'review-one': { const t = state.transactions.find(x => x.id === id); if (t) { t.reviewed = true; touch(t); save(); render(); } break; }
     case 'review-page': ui.reviewPage = Math.max(0, (ui.reviewPage || 0) + +el.dataset.d); render(); break;
     case 'review-page-done': {
       const q = reviewQueue().slice(ui.reviewPage * REVIEW_PAGE, ui.reviewPage * REVIEW_PAGE + REVIEW_PAGE);
-      q.forEach(t => t.reviewed = true); save(); render(); toast(`Marked ${q.length} as reviewed`); break;
+      q.forEach(t => { t.reviewed = true; touch(t); }); save(); render(); toast(`Marked ${q.length} as reviewed`); break;
+    }
+    case 'review-everything': {
+      const q = reviewQueue();
+      if (!confirmInline(`Mark all ${q.length} transactions as reviewed?`)) break;
+      q.forEach(t => { t.reviewed = true; touch(t); }); ui.reviewPage = 0; save(); render(); toast(`Marked ${q.length} as reviewed`); break;
     }
     case 'review-all-list': if (MINI) { openFull('transactions'); break; } ui.tab = 'transactions'; ui.txnFilter = 'review'; render(); window.scrollTo(0, 0); break;
     case 'scroll-accounts': if (MINI) { openFull('overview'); break; } $('#accounts-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); break;
@@ -3550,6 +3567,14 @@ if (MINI) {
 } else if (TITLES[location.hash.slice(1)]) ui.tab = location.hash.slice(1);
 if (state) { takeSnapshot(); save(); }
 render();
+// v1.20.4: Plaid history imported earlier landed as "to review" — mark charges older than 14 days reviewed, once per device.
+if (state && !state.settings.plaidHistoryReviewed) {
+  const cut = addDaysISO(isoDate(new Date()), -14);
+  let n = 0;
+  for (const t of state.transactions) if (t.source === 'plaid' && !t.reviewed && t.date < cut) { t.reviewed = true; touch(t); n++; }
+  state.settings.plaidHistoryReviewed = true; save();
+  if (n) setTimeout(() => toast(`Marked ${n} older Plaid transactions as reviewed`), 1500);
+}
 (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { pollPlaid(); maybeAutoSync(); maybeRefreshHomes(); setTimeout(maybeCheckin, 600); resumePlaidOAuth(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state) { (cloudReady() ? cloudSync() : Promise.resolve()).finally(() => { pollPlaid(); maybeAutoSync(); safeRender(); maybeCheckin(); }); } });
 // Plaid news: the worker hears from Plaid instantly; ask it every minute while Tally is on screen (a tiny request when nothing changed).
