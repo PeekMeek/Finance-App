@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.20.4';
+const APP_VERSION = '1.21.0';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -2401,8 +2401,10 @@ function payTotals() {
   const year = p.amount * PAY_FREQ[p.freq || 'biweekly'].perYear;
   return { perCheck: p.amount, freq: p.freq || 'biweekly', year, month: year / 12 };
 }
-function goalsRemaining() { return state.goals.reduce((s, g) => s + Math.max(0, g.target - goalSaved(g)), 0); }
-function plannedGoalMonthly() { return state.goals.filter(g => g.target - goalSaved(g) > 0).reduce((s, g) => s + (g.monthly || 0), 0); }
+// A goal "with a plan" has a monthly contribution; "just a target" goals only get money when you add it yourself.
+function hasPlan(g) { return g.monthly > 0; }
+function goalsRemaining() { return state.goals.filter(hasPlan).reduce((s, g) => s + Math.max(0, g.target - goalSaved(g)), 0); }
+function plannedGoalMonthly() { return state.goals.filter(g => hasPlan(g) && g.target - goalSaved(g) > 0).reduce((s, g) => s + g.monthly, 0); }
 function fundedBy(remaining, perMonth) {
   if (remaining <= 0) return 'all goals already reached';
   if (perMonth <= 0) return 'never at this rate';
@@ -2445,11 +2447,11 @@ function renderPayCard(budgeted) {
       ${left < 0 ? `<div class="note warn" style="margin-top:12px">Your budget is ${money(-left, { cents: false })} a month more than your take-home pay.</div>` : `
       <div class="scenarios">
         <div class="scenario">
-          <div class="eyebrow">1 · All leftover into goals</div>
+          <div class="eyebrow">1 · All leftover into goals with a plan</div>
           <div class="row2"><span>To goals</span><b class="num pos">${money(s1Goals, { cents: false })}/mo</b></div>
           <div class="row2"><span>Free cash</span><b class="num">${money(s1Free, { cents: false })}/mo</b></div>
           <div class="row2 faint"><span>Over a year</span><span class="num">${money(s1Goals * 12, { cents: false })} to goals</span></div>
-          <div class="faint" style="margin-top:6px">${state.goals.length ? fundedBy(remaining, s1Goals) : 'Add a goal to see when it’s funded'}</div>
+          <div class="faint" style="margin-top:6px">${state.goals.some(hasPlan) ? fundedBy(remaining, s1Goals) : state.goals.length ? 'None of your goals has a monthly plan yet' : 'Add a goal to see when it’s funded'}</div>
         </div>
         <div class="scenario">
           <div class="eyebrow">2 · Keep the leftover</div>
@@ -2458,7 +2460,8 @@ function renderPayCard(budgeted) {
           <div class="row2 faint"><span>Over a year</span><span class="num">${money(s2Free * 12, { cents: false })} kept</span></div>
           <div class="faint" style="margin-top:6px">${state.goals.length ? (planned ? fundedBy(remaining, s2Goals) : 'Only your planned monthly contributions go to goals — none are set yet') : 'Goals get nothing extra'}</div>
         </div>
-      </div>`}
+      </div>
+      ${state.goals.some(g => !hasPlan(g)) ? `<p class="faint" style="margin:10px 0 0">Goals that are just a target (${state.goals.filter(g => !hasPlan(g)).map(g => esc(g.name)).join(', ')}) aren’t included — they only get what you add yourself.</p>` : ''}`}
     </section>`;
 }
 function editPay() {
@@ -2542,12 +2545,14 @@ function renderGoals() {
   const target = state.goals.reduce((s, g) => s + g.target, 0);
   const thisMonth = monthKey(new Date());
   const contributedThisMonth = state.goals.reduce((s, g) => s + g.contributions.filter(c => c.date.startsWith(thisMonth)).reduce((x, c) => x + c.amount, 0), 0);
+  const plan = plannedGoalMonthly(), planCount = state.goals.filter(g => hasPlan(g) && g.target - goalSaved(g) > 0).length;
   return `
     ${state.goals.length ? `<section class="card">
-      <div class="budget-summary">
+      <div class="budget-summary four">
         <div><div class="k">Saved</div><div class="v num">${money(total, { cents: false })}</div></div>
         <div><div class="k">Of targets</div><div class="v num">${money(target, { cents: false })}</div></div>
-        <div><div class="k">This month</div><div class="v num pos">${money(contributedThisMonth, { cents: false })}</div></div>
+        <div><div class="k">Monthly plan</div><div class="v num">${money(plan, { cents: false })}<span class="per">/mo</span></div><div class="sub">${planCount ? `${planCount} goal${planCount === 1 ? '' : 's'} · ${money(plan * 12, { cents: false })}/yr` : 'No monthly plans yet'}</div></div>
+        <div><div class="k">This month</div><div class="v num pos">${money(contributedThisMonth, { cents: false })}</div><div class="sub">${plan ? `of ${money(plan, { cents: false })} planned` : 'added so far'}</div></div>
       </div>
     </section>` : `<div class="empty card"><div style="font-size:34px">🎯</div><h3>No goals yet</h3><p>Set a target, pick a date, and log what you put toward it.</p></div>`}
     <div class="goal-grid">${state.goals.map(goalCard).join('')}</div>
@@ -2562,6 +2567,7 @@ function goalCard(g) {
   if (remaining <= 0) hint = '🎉 Goal reached!';
   else if (months != null && months > 0) hint = `Put in <b class="num">${money(remaining / months, { cents: false })}</b>/month to hit it by ${parseISO(g.due).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })}`;
   else if (months === 0) hint = `Due this month — <b class="num">${money(remaining, { cents: false })}</b> to go`;
+  if (remaining > 0 && !hasPlan(g)) hint = `<span class="tag-flex">Just a target</span> Add money whenever you like${months != null && months > 0 ? ` — about <b class="num">${money(remaining / months, { cents: false })}</b>/month would hit it by ${parseISO(g.due).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })}` : ''}.`;
   if (remaining > 0 && g.monthly > 0) {
     const n = Math.ceil(remaining / g.monthly);
     const d = new Date(); d.setMonth(d.getMonth() + n);
@@ -3195,11 +3201,20 @@ function editGoal(id) {
       <label class="field"><span>Target amount</span><input class="input" name="target" type="number" step="1" min="1" value="${g?.target ?? ''}" required></label>
       <label class="field"><span>Target date (optional)</span><input class="input" name="due" type="date" value="${g?.due || ''}"></label>
     </div>
-    <div class="row">
-      <label class="field"><span>Monthly contribution</span><input class="input" name="monthly" type="number" step="1" min="0" value="${g?.monthly ?? ''}" placeholder="e.g. 250"></label>
-      <label class="field"><span>Target yearly amount</span><input class="input" name="yearly" type="number" step="1" min="0" value="${g?.yearly ?? ''}" placeholder="e.g. 3000"></label>
+    <div class="field"><span>How will you save for it?</span>
+      <div class="chips" id="goal-mode">
+        <button type="button" class="chip ${!g || hasPlan(g) || g.yearly > 0 ? 'active' : ''}" data-mode="plan">Monthly plan</button>
+        <button type="button" class="chip ${g && !hasPlan(g) && !(g.yearly > 0) ? 'active' : ''}" data-mode="target">Just a target</button>
+      </div>
     </div>
-    <p class="faint" id="goal-monthly-hint" style="margin-top:-4px">Fill in either one and Tally works out the other. At the end of each month it asks whether to add your monthly contribution.</p>
+    <div id="goal-plan">
+      <div class="row">
+        <label class="field"><span>Monthly contribution</span><input class="input" name="monthly" type="number" step="1" min="0" value="${g?.monthly || ''}" placeholder="e.g. 250"></label>
+        <label class="field"><span>Target yearly amount</span><input class="input" name="yearly" type="number" step="1" min="0" value="${g?.yearly || ''}" placeholder="e.g. 3000"></label>
+      </div>
+      <p class="faint" style="margin-top:-4px">Fill in either one and Tally works out the other. At the end of each month it asks whether to add your monthly contribution, and it counts toward your monthly plan.</p>
+    </div>
+    <p class="faint" id="goal-target-hint" style="margin-top:-4px">No monthly amount: Tally won’t ask at the end of the month and won’t put leftover money into it. Add to it yourself with <b>+ Contribute</b> whenever you want.</p>
     ${g && goalExpenses(g).length ? `<div class="field"><span>Paid from this goal (${money(goalSpent(g))})</span><div class="txn-list">${goalExpenses(g).map(txnRow).join('')}</div></div>` : ''}
     ${g && g.contributions.length ? `<div class="field"><span>Contributions</span><div class="txn-list">${[...g.contributions].reverse().map(c => `<div class="txn" style="cursor:default"><div class="txn-ico">${c.amount >= 0 ? '➕' : '➖'}</div><div><div class="txn-desc">${dayLabel(c.date)}</div>${c.note ? `<div class="txn-meta">${esc(c.note)}</div>` : ''}</div><div class="txn-amt num ${c.amount >= 0 ? 'pos' : 'neg'}">${money(c.amount, { sign: true })} <button class="link-btn" value="rm:${c.id}" formnovalidate title="Remove">✕</button></div></div>`).join('')}</div></div>` : ''}
     <div class="modal-actions">
@@ -3209,13 +3224,23 @@ function editGoal(id) {
     </div>`,
     form => {
       const f = Object.fromEntries(new FormData(form));
-      const data = { emoji: f.emoji.trim() || '🎯', name: f.name.trim(), target: +f.target, due: f.due || null, monthly: Math.max(0, +f.monthly || 0), yearly: Math.max(0, +f.yearly || 0) };
+      const targetOnly = $('#goal-mode .chip.active', form)?.dataset.mode === 'target';
+      let monthly = targetOnly ? 0 : Math.max(0, +f.monthly || 0), yearly = targetOnly ? 0 : Math.max(0, +f.yearly || 0);
+      if (!monthly && yearly) monthly = Math.round(yearly / 12); // a yearly amount alone still means a monthly plan
+      const data = { emoji: f.emoji.trim() || '🎯', name: f.name.trim(), target: +f.target, due: f.due || null, monthly, yearly };
       if (g) Object.assign(g, data); else state.goals.push({ id: uid(), contributions: [], promptedThrough: addMonths(monthKey(new Date()), -1), ...data });
       save(); render();
     },
     form => {
       // Typing in one box fills the other until you edit it yourself.
       let mAuto = !g?.monthly, yAuto = !g?.yearly;
+      const setMode = mode => {
+        for (const c of $$('#goal-mode .chip', form)) c.classList.toggle('active', c.dataset.mode === mode);
+        $('#goal-plan', form).hidden = mode === 'target';
+        $('#goal-target-hint', form).hidden = mode !== 'target';
+      };
+      setMode($('#goal-mode .chip.active', form).dataset.mode);
+      $('#goal-mode', form).addEventListener('click', e => { const c = e.target.closest('.chip'); if (c) setMode(c.dataset.mode); });
       form.monthly.addEventListener('input', () => { mAuto = false; if (yAuto) form.yearly.value = form.monthly.value ? Math.round(+form.monthly.value * 12) : ''; });
       form.yearly.addEventListener('input', () => { yAuto = false; if (mAuto) form.monthly.value = form.yearly.value ? Math.round(+form.yearly.value / 12) : ''; });
       form.addEventListener('click', e => { const r = e.target.closest('.txn[data-id]'); if (r && !e.target.closest('button')) { e.preventDefault(); $('#modal').close(); editTxn(r.dataset.id); } });
