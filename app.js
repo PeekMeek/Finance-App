@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.21.0';
+const APP_VERSION = '1.22.0';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -725,7 +725,9 @@ function mergePlaid(payload, from) {
       const a = acctOf[pt.a];
       if (!a) continue;
       seen.add(pt.i);
-      const fields = { accountId: a.id, date: pt.ad || pt.d, amount: round2(-pt.amt), desc: pt.m || pt.n || 'Transaction', raw: pt.n, pending: !!pt.p };
+      const fields = { accountId: a.id, date: pt.ad || pt.d, amount: round2(-pt.amt), desc: pt.m || pt.n || 'Transaction', raw: pt.n, pending: !!pt.p,
+        // details for the transaction window
+        posted: pt.ad && pt.ad !== pt.d ? pt.d : undefined, loc: pt.loc, logo: pt.logo, web: pt.web, channel: pt.ch, via: pt.via, bankDesc: pt.od, pfc: pt.cd || pt.c || undefined };
       let t = byPlaid.get(pt.i);
       if (!t && pt.pid) t = byPlaid.get(pt.pid);  // the pending charge posted — keep your category, note and review
       if (!t) {
@@ -738,8 +740,11 @@ function mergePlaid(payload, from) {
         }
         t = best;
       }
+      const empty = Object.keys(fields).filter(k => fields[k] == null);
+      for (const k of empty) delete fields[k];
       if (t) {
         if (t.plaidId && t.plaidId !== pt.i) byPlaid.delete(t.plaidId);
+        for (const k of empty) delete t[k]; // e.g. a posted charge no longer has a separate posted date
         Object.assign(t, fields); t.plaidId = pt.i; byPlaid.set(pt.i, t);
       } else {
         // Plaid back-fills about a year of history; only recent charges need your review.
@@ -2786,6 +2791,40 @@ function addCatFromPicker(form) {
   $(`.cat-opt[data-cat="${c.id}"]`, form).click();
 }
 
+
+/* ---------- Transaction details (location, merchant, dates) ---------- */
+function humanCode(code) { return String(code || '').replace(/^(FOOD_AND_DRINK|GENERAL_MERCHANDISE|GENERAL_SERVICES|TRANSPORTATION|RENT_AND_UTILITIES|LOAN_PAYMENTS|ENTERTAINMENT|PERSONAL_CARE|HOME_IMPROVEMENT|MEDICAL|TRAVEL|TRANSFER_IN|TRANSFER_OUT|BANK_FEES|INCOME|GOVERNMENT_AND_NON_PROFIT)_(?=.)/, '').replace(/_/g, ' ').toLowerCase().replace(/^\w/, c => c.toUpperCase()); }
+function txnDetails(t, a) {
+  const rows = [];
+  const row = (k, v) => v && rows.push(`<div class="dt-row"><span>${k}</span><span>${v}</span></div>`);
+  const L = t.loc || {};
+  const where = [L.ad, [L.ci, [L.rg, L.pc].filter(Boolean).join(' ')].filter(Boolean).join(', ')].filter(Boolean);
+  const hasPoint = Number.isFinite(L.lat) && Number.isFinite(L.lon);
+  const channel = t.channel === 'in store' ? '🏬 In store' : t.channel === 'online' ? '🌐 Online' : '';
+  row('Status', t.pending ? '<span class="pill warn-pill">Pending</span>' : 'Posted');
+  row(t.posted ? 'Purchased' : 'Date', longDate(t.date));
+  if (t.posted) row('Posted', longDate(t.posted));
+  row('Account', esc(acctName(a)) + (a?.org && !acctName(a).includes(a.org) ? ` <span class="faint">· ${esc(a.org)}</span>` : ''));
+  row('How', [channel, t.via ? `via ${esc(t.via)}` : ''].filter(Boolean).join(' · '));
+  if (where.length || L.sn) row('Where', `${where.map(esc).join('<br>')}${L.sn ? `<div class="faint">Store #${esc(L.sn)}</div>` : ''}`);
+  if (t.bankDesc || (t.raw && t.raw !== t.desc)) row('On statement', `<span class="mono">${esc(t.bankDesc || t.raw)}</span>`);
+  if (t.pfc) row('Plaid category', esc(humanCode(t.pfc)));
+  row('From', esc({ plaid: 'Plaid', simplefin: 'SimpleFIN', csv: 'CSV import', copilot: 'Copilot import', manual: 'Added by you', demo: 'Sample data' }[t.source] || t.source || '') + (t.plaidId && t.source !== 'plaid' ? ' · now updated by Plaid' : ''));
+  const q = encodeURIComponent([prettyDesc(t.desc), ...where].join(', '));
+  const mapsUrl = hasPoint ? `https://maps.apple.com/?q=${encodeURIComponent(prettyDesc(t.desc))}&ll=${L.lat},${L.lon}` : where.length ? `https://maps.apple.com/?q=${q}` : '';
+  const d = 0.004, bbox = hasPoint ? [L.lon - d * 1.6, L.lat - d, L.lon + d * 1.6, L.lat + d].map(n => n.toFixed(5)).join(',') : '';
+  return `<div class="txn-details">
+    ${t.logo || t.web ? `<div class="dt-merchant">${t.logo ? `<img src="${esc(t.logo)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}<div><b>${esc(prettyDesc(t.desc))}</b>${t.web ? `<a href="https://${esc(t.web.replace(/^https?:\/\//, ''))}" target="_blank" rel="noopener">${esc(t.web.replace(/^https?:\/\/(www\.)?/, ''))}</a>` : ''}</div></div>` : ''}
+    ${rows.join('')}
+    ${hasPoint ? `<div class="dt-map"><iframe loading="lazy" title="Map" referrerpolicy="no-referrer" src="https://www.openstreetmap.org/export/embed.html?bbox=${bbox}&layer=mapnik&marker=${L.lat},${L.lon}"></iframe></div>` : ''}
+    ${mapsUrl ? `<a class="btn small" href="${mapsUrl}" target="_blank" rel="noopener">📍 Open in Maps</a>` : ''}
+    ${!where.length && !channel && isBankSource(t.source) && t.source === 'simplefin' ? '<p class="faint" style="margin:6px 0 0">SimpleFIN doesn’t send store locations — banks connected through Plaid do.</p>' : ''}
+  </div>`;
+}
+// Remember whether you like the Details section open or closed.
+document.addEventListener('toggle', e => { if (e.target.classList?.contains('dt-wrap')) ui.detailsOpen = e.target.open; }, true);
+function longDate(iso) { return parseISO(iso).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); }
+
 function editTxn(id) {
   const t = state.transactions.find(x => x.id === id);
   if (!t) return;
@@ -2794,6 +2833,7 @@ function editTxn(id) {
   openModal(`
     <h2>${esc(prettyDesc(t.desc))}</h2>
     <p class="faint num">${money(t.amount, { sign: true })} · ${dayLabel(t.date)} · ${esc(acctName(a))}${t.pending ? ' · pending' : ''}</p>
+    ${!editable ? `<details class="dt-wrap" ${ui.detailsOpen !== false ? 'open' : ''}><summary>Details</summary>${txnDetails(t, a)}</details>` : ''}
     ${editable ? `<div class="row">
       <label class="field"><span>Description</span><input class="input" name="desc" value="${esc(t.desc)}" required></label>
       <label class="field"><span>Amount</span><input class="input" name="amount" type="number" step="0.01" value="${t.amount}" required></label>

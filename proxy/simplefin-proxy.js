@@ -38,7 +38,7 @@ const app = {
     /* ---------- Quick check: open https://<your-worker>/version in any browser ---------- */
     if (url.pathname === '/version') {
       return new Response(JSON.stringify({
-        tally_worker: '1.20.2',
+        tally_worker: '1.22.0',
         plaid_keys: !!(env.PLAID_CLIENT_ID && env.PLAID_SECRET),
         plaid_env: (env.PLAID_ENV || 'production').toLowerCase(),
         storage: !!env.TALLY_KV, widget_key: !!env.WIDGET_KEY,
@@ -423,10 +423,23 @@ function compactAccount(a) {
     current: a.balances?.current, available: a.balances?.available, currency: a.balances?.iso_currency_code || 'USD' };
 }
 function compactTxn(t) {
-  return { i: t.transaction_id, a: t.account_id, d: t.date, ad: t.authorized_date || null, n: t.name || t.original_description || '', m: t.merchant_name || '',
+  const o = { i: t.transaction_id, a: t.account_id, d: t.date, ad: t.authorized_date || null, n: t.name || t.original_description || '', m: t.merchant_name || '',
     amt: t.amount, p: !!t.pending, pid: t.pending_transaction_id || null,
     c: t.personal_finance_category?.primary || '', cd: t.personal_finance_category?.detailed || '' };
+  // Extra detail for the transaction window (only what Plaid actually has).
+  const L = t.location || {};
+  const loc = { ad: L.address, ci: L.city, rg: L.region, pc: L.postal_code, lat: L.lat, lon: L.lon, sn: L.store_number };
+  for (const k in loc) if (loc[k] == null || loc[k] === '') delete loc[k];
+  if (Object.keys(loc).length) o.loc = loc;
+  if (t.original_description && t.original_description !== o.n) o.od = t.original_description;
+  if (t.logo_url) o.logo = t.logo_url;
+  if (t.website) o.web = t.website;
+  if (t.payment_channel) o.ch = t.payment_channel; // 'in store' | 'online' | 'other'
+  const cp = (t.counterparties || []).find(c => c.type === 'marketplace' || c.type === 'payment_app' || c.type === 'payment_terminal');
+  if (cp?.name && cp.name !== o.m) o.via = cp.name;  // e.g. paid through PayPal / Square
+  return o;
 }
+const DATA_VERSION = 2; // bump when compactTxn keeps more detail → the next sync re-reads history once
 
 // Pulls everything new for one bank login. Returns the transactions that are new to the worker.
 async function syncPlaidItem(env, itemId) {
@@ -434,14 +447,16 @@ async function syncPlaidItem(env, itemId) {
   const it = items.find(x => x.item_id === itemId);
   if (!it) return { added: [] };
   const data = await plaidData(env, itemId);
-  const firstSync = !it.cursor;
-  let cursor = it.cursor || null, tries = 0;
+  // Older copies lack the extra detail: read the whole history again once (no alerts for it).
+  const refill = data.v !== DATA_VERSION;
+  const firstSync = !it.cursor || refill;
+  let cursor = refill ? null : it.cursor || null, tries = 0;
   const added = [];
   for (;;) {
     let pages = [], c = cursor;
     try {
       for (;;) {
-        const r = await plaidCall(env, '/transactions/sync', { access_token: it.access_token, cursor: c || undefined, count: 500 });
+        const r = await plaidCall(env, '/transactions/sync', { access_token: it.access_token, cursor: c || undefined, count: 500, options: { include_original_description: true } });
         pages.push(r); c = r.next_cursor;
         if (!r.has_more) break;
       }
@@ -467,6 +482,7 @@ async function syncPlaidItem(env, itemId) {
   if (!data.accounts.length) {
     try { data.accounts = (await plaidCall(env, '/accounts/get', { access_token: it.access_token })).accounts.map(compactAccount); } catch {}
   }
+  data.v = DATA_VERSION;
   // Keep about 13 months.
   const cutoff = new Date(Date.now() - KEEP_DAYS * 86400000).toISOString().slice(0, 10);
   for (const [id, t] of Object.entries(data.txns)) if (t.d < cutoff) delete data.txns[id];
@@ -496,6 +512,12 @@ async function plaidRoutes(request, env, url, json, ctx) {
   try {
     // Anything in Tally that just wants to know "is there news?"
     if (path === '/plaid/data' && request.method === 'GET') {
+      // First request after an update that keeps more detail: re-read history in the background.
+      if (!(await env.TALLY_KV.get('plaid:refilled:' + DATA_VERSION))) {
+        await env.TALLY_KV.put('plaid:refilled:' + DATA_VERSION, '1');
+        const job = (async () => { for (const it of await plaidItems(env)) if (it.status !== 'login') await syncPlaidItem(env, it.item_id).catch(e => console.warn('refill', e.message)); })();
+        if (ctx?.waitUntil) ctx.waitUntil(job); else await job;
+      }
       const updated = Number(await env.TALLY_KV.get('plaid:updated') || 0);
       const since = Number(url.searchParams.get('since') || 0);
       if (since && updated <= since) return json({ updated, unchanged: true });
