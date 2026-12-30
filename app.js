@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.22.0';
+const APP_VERSION = '1.22.1';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -2345,6 +2345,20 @@ function txnRow(t) {
   </div>`;
 }
 
+// A row in the category window: date + account, amount, and the running total so far.
+function catTxnRow(t, running) {
+  const a = acct(t.accountId);
+  const why = running != null ? '' : t.excluded ? 'Excluded' : t.goalId && goalById(t.goalId) ? `🎯 ${esc(goalById(t.goalId).name)}` : t.amount >= 0 ? 'Refund / credit' : '';
+  return `<div class="txn ${running == null ? 'is-excluded' : ''}" data-act="edit-txn" data-id="${esc(t.id)}">
+    <div class="txn-ico cat-day"><b>${parseISO(t.date).getDate()}</b><span>${parseISO(t.date).toLocaleDateString('en-US', { weekday: 'short' })}</span></div>
+    <div style="min-width:0">
+      <div class="txn-desc">${esc(prettyDesc(t.desc))}</div>
+      <div class="txn-meta">${t.pending ? '<span class="pill pending">Pending</span>' : ''}${why ? `<span>${why}</span><span>·</span>` : ''}<span>${esc(acctName(a))}</span>${t.note ? `<span>· ${esc(t.note)}</span>` : ''}</div>
+    </div>
+    <div class="txn-amt num ${t.amount > 0 ? 'pos' : ''}">${money(t.amount, { sign: true })}${running != null ? `<div class="run-total">${money(running)}</div>` : ''}</div>
+  </div>`;
+}
+
 /* ---------- Budget ---------- */
 function renderBudget() {
   const m = ui.budgetMonth;
@@ -3159,7 +3173,14 @@ function addManualAccount() {
 
 function editBudget(catId) {
   const c = cat(catId), m = ui.budgetMonth;
-  const recent = state.transactions.filter(t => t.category === catId && t.date.startsWith(m)).slice(0, 8);
+  // Exactly the charges the Budget page counts for this category (same rules as monthSpending), oldest first,
+  // so the running total on the last row equals the category's total.
+  const inCat = monthTxns(m).filter(t => t.category === catId).sort((x, y) => x.date.localeCompare(y.date));
+  const counted = inCat.filter(t => t.amount < 0 && !t.excluded && !(t.goalId && goalById(t.goalId)));
+  const notCounted = inCat.filter(t => !counted.includes(t));
+  let run = 0;
+  const countedRows = counted.map(t => { run -= t.amount; return catTxnRow(t, run); }).join('');
+  const total = run;
   openModal(`
     <h2>${c.emoji} ${esc(c.name)}</h2>
     <label class="check"><input type="checkbox" name="excluded" ${c.excluded ? 'checked' : ''}> Exclude from budget (e.g. work expenses you get reimbursed for)</label>
@@ -3175,9 +3196,14 @@ function editBudget(catId) {
       <label class="field" style="flex:0 0 80px"><span>Emoji</span><input class="input" name="emoji" value="${esc(c.emoji)}" maxlength="4"></label>
     </div>
     <label class="field"><span>Parent category</span><input class="input" name="group" value="${esc(c.excluded ? '' : c.group || '')}" list="group-list" placeholder="None — stands on its own"><datalist id="group-list">${parentNames().map(g => `<option value="${esc(g)}">`).join('')}</datalist></label>
-    ${recent.length ? `<div class="field"><span>${monthLabel(m)}</span><div class="txn-list">${recent.map(txnRow).join('')}</div></div>` : ''}
+    ${inCat.length ? `<div class="field"><span>${monthLabel(m)} <span class="faint" style="font-weight:400">· oldest first, with a running total</span></span>
+      <div class="txn-list cat-txns">${countedRows || '<p class="faint" style="padding:12px 14px;margin:0">No spending counted this month.</p>'}
+        ${notCounted.length ? `<div class="cat-sub">Not counted (${notCounted.length}) — refunds, credits, excluded or paid from a goal</div>${notCounted.map(t => catTxnRow(t, null)).join('')}` : ''}
+      </div></div>` : `<p class="faint">No transactions in ${monthLabel(m)}.</p>`}
     <div class="modal-actions">
-      <button class="btn danger" value="delete" formnovalidate>Delete category</button><span class="spacer"></span>
+      <div class="cat-total"><span>${counted.length} charge${counted.length === 1 ? '' : 's'} in ${monthLabel(m).split(' ')[0]}</span><b class="num">${money(total)}</b></div>
+      <span class="spacer"></span>
+      <button class="btn danger" value="delete" formnovalidate>Delete</button>
       <button class="btn" value="cancel" formnovalidate>Cancel</button>
       <button class="btn primary" value="ok">Save</button>
     </div>`,

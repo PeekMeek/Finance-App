@@ -522,3 +522,13 @@ body.mini .toast { bottom: 120px; }
 .dt-row .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; word-break: break-word; }
 .dt-map { margin: 10px 0 8px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); height: 170px; }
 .dt-map iframe { width: 100%; height: 100%; border: 0; filter: invert(.9) hue-rotate(180deg) saturate(.6) brightness(.95); }
+/* Category window: every counted charge with a running total */
+.cat-txns { max-height: 46vh; overflow-y: auto; }
+.cat-day { display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1; gap: 2px; border-radius: 10px; }
+.cat-day b { font-size: 14px; }
+.cat-day span { font-size: 9.5px; color: var(--ink-3); text-transform: uppercase; }
+.run-total { font-size: 11.5px; font-weight: 500; color: var(--ink-3); margin-top: 2px; text-align: right; }
+.cat-sub { padding: 8px 14px; font-size: 12px; color: var(--ink-3); background: var(--surface-2); border-top: 1px solid var(--line); }
+.cat-total { display: flex; flex-direction: column; justify-content: center; line-height: 1.15; }
+.cat-total span { font-size: 12px; color: var(--ink-3); }
+.cat-total b { font-size: 19px; }
