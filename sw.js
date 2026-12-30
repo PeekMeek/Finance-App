@@ -1,13 +1,14 @@
 // Tally service worker — caches the app shell so it opens offline.
 // Bump CACHE when you change any file so phones pick up the new version.
-const CACHE = 'tally-v1.22.1';
+const CACHE = 'tally-v1.22.2';
 const SHELL = [
   './', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)));
+  // cache: 'reload' skips the browser's own HTTP cache, so a new version never installs yesterday's files.
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))));
 });
 
 self.addEventListener('activate', e => {
