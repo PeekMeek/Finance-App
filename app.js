@@ -8,7 +8,7 @@
    Constants
    ========================================================================= */
 const STORE_KEY = 'tally.v1';
-const APP_VERSION = '1.22.2';
+const APP_VERSION = '1.22.3';
 // ?mini=1 → compact view for the Windows tray flyout
 const MINI = new URLSearchParams(location.search).has('mini');
 // Running inside the Windows tray window (WebView2) → it can hide / quit the window for us.
@@ -2446,6 +2446,7 @@ function renderPayCard(budgeted) {
   const s1Goals = Math.max(0, left), s1Free = Math.min(0, left);
   const s2Goals = Math.max(0, Math.min(planned, left)), s2Free = left - s2Goals;
   const goalBar = Math.max(0, Math.min(100 - usedPct, planned / pay.month * 100));
+  const short = left >= 0 ? Math.max(0, planned - left) : 0; // goal plans that the leftover can't cover
   return `<section class="card">
       <div class="card-head"><h2>💵 Take-home pay</h2><button class="btn small" data-act="edit-pay">Edit</button></div>
       <div class="budget-summary">
@@ -2460,10 +2461,11 @@ function renderPayCard(budgeted) {
       </div>
       <div class="pay-legend">
         <span><i style="background:var(--warn)"></i>Budget <b class="num">${money(budgeted, { cents: false })}</b> · ${Math.round(budgeted / pay.month * 100)}%</span>
-        <span><i style="background:var(--accent)"></i>Planned goals <b class="num">${money(planned, { cents: false })}</b></span>
+        <span><i style="background:var(--accent)"></i>Planned goals <b class="num">${money(planned, { cents: false })}</b>${short ? ` <span class="neg">· ${money(short, { cents: false })} more than is left</span>` : ''}</span>
         <span><i style="background:var(--surface-2)"></i>${left >= 0 ? 'Left after budget' : 'Budget exceeds pay by'} <b class="num ${left < 0 ? 'neg' : ''}">${money(Math.abs(left), { cents: false })}</b>/mo</span>
       </div>
       ${left < 0 ? `<div class="note warn" style="margin-top:12px">Your budget is ${money(-left, { cents: false })} a month more than your take-home pay.</div>` : `
+      ${short ? `<div class="note warn" style="margin-top:12px">Your goals’ monthly plans add up to <b class="num">${money(planned, { cents: false })}</b>, but only <b class="num">${money(left, { cents: false })}</b> is left after your budget — <b class="num">${money(short, { cents: false })}/mo short</b>. Goals can only get ${money(left, { cents: false })} a month (below), so they’ll finish later than their cards say. Lower a goal’s monthly amount, trim the budget, or make a goal “just a target”.</div>` : ''}
       <div class="scenarios">
         <div class="scenario">
           <div class="eyebrow">1 · All leftover into goals with a plan</div>
@@ -2475,6 +2477,7 @@ function renderPayCard(budgeted) {
         <div class="scenario">
           <div class="eyebrow">2 · Keep the leftover</div>
           <div class="row2"><span>To goals</span><b class="num">${money(s2Goals, { cents: false })}/mo</b></div>
+          ${short ? `<div class="row2 faint"><span>Your plan</span><span class="num neg">${money(planned, { cents: false })}/mo · ${money(short, { cents: false })} short</span></div>` : ''}
           <div class="row2"><span>Free cash</span><b class="num pos">${money(s2Free, { cents: false })}/mo</b></div>
           <div class="row2 faint"><span>Over a year</span><span class="num">${money(s2Free * 12, { cents: false })} kept</span></div>
           <div class="faint" style="margin-top:6px">${state.goals.length ? (planned ? fundedBy(remaining, s2Goals) : 'Only your planned monthly contributions go to goals — none are set yet') : 'Goals get nothing extra'}</div>
@@ -2570,7 +2573,11 @@ function renderGoals() {
       <div class="budget-summary four">
         <div><div class="k">Saved</div><div class="v num">${money(total, { cents: false })}</div></div>
         <div><div class="k">Of targets</div><div class="v num">${money(target, { cents: false })}</div></div>
-        <div><div class="k">Monthly plan</div><div class="v num">${money(plan, { cents: false })}<span class="per">/mo</span></div><div class="sub">${planCount ? `${planCount} goal${planCount === 1 ? '' : 's'} · ${money(plan * 12, { cents: false })}/yr` : 'No monthly plans yet'}</div></div>
+        <div><div class="k">Monthly plan</div><div class="v num">${money(plan, { cents: false })}<span class="per">/mo</span></div><div class="sub">${planCount ? `${planCount} goal${planCount === 1 ? '' : 's'} · ${money(plan * 12, { cents: false })}/yr` : 'No monthly plans yet'}</div>${(() => {
+          const pay = payTotals(); if (!pay || !plan) return '';
+          const left = pay.month - state.categories.reduce((x, c) => x + budgetFor(c.id, monthKey(new Date())), 0);
+          return plan > left ? `<div class="sub neg">${left > 0 ? `Only ${money(left, { cents: false })}/mo left after your budget` : 'Nothing left after your budget'}</div>` : `<div class="sub pos">Fits — ${money(left - plan, { cents: false })}/mo to spare</div>`;
+        })()}</div>
         <div><div class="k">This month</div><div class="v num pos">${money(contributedThisMonth, { cents: false })}</div><div class="sub">${plan ? `of ${money(plan, { cents: false })} planned` : 'added so far'}</div></div>
       </div>
     </section>` : `<div class="empty card"><div style="font-size:34px">🎯</div><h3>No goals yet</h3><p>Set a target, pick a date, and log what you put toward it.</p></div>`}
